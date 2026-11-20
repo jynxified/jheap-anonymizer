@@ -115,7 +115,6 @@
       </plugins>
     </pluginManagement>
 
-    <!-- Danach die benutzten Plugins einbinden -->
     <plugins>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
