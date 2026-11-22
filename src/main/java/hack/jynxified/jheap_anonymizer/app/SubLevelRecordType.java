@@ -34,7 +34,7 @@ public enum SubLevelRecordType implements RecordType {
      *
      * @param tag the byte value (tag) within a heap dump that identifies the segment
      */
-    private SubLevelRecordType(final byte tag) {
+    SubLevelRecordType(final byte tag) {
         this.tag = tag;
     }
     

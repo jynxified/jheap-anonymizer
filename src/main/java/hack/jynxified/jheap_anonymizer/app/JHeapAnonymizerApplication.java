@@ -37,8 +37,9 @@ import picocli.CommandLine.Option;
  * object dependency graphs compared to the original dump.
  * </p>
  * <p>Written by @Jynx<br/>
- * {@link https://github.com/jynxified}<br/>
- * {@link mailto:jynxified@proton.me}</p>
+ * <a href="https://github.com/jynxified">GitHub</a><br/>
+ * <a href="https://jynxified.wordpress.com/">BLOG</a><br/>
+ * <a href="mailto:jynxified@proton.me">Mail</a></p>
  * <p>
  * <strong>History:</strong>
  * <ul>
