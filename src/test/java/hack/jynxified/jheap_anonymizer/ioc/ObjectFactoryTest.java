@@ -8,11 +8,12 @@ import static org.mockito.Mockito.when;
 
 import java.io.File;
 import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.PrintWriter;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -20,6 +21,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import hack.jynxified.jheap_anonymizer.app.AnonymizationLevel;
 import hack.jynxified.jheap_anonymizer.app.AnonymizerRecordProcessor;
 import hack.jynxified.jheap_anonymizer.app.HprofInputStream;
 import hack.jynxified.jheap_anonymizer.app.HprofOutputStream;
@@ -92,10 +94,15 @@ class ObjectFactoryTest {
     class CreateHprofInputStreamTests {
 
         @Test
-        @Disabled
         void shouldCreateHprofInputStreamSuccessfully(@TempDir Path tempDir) throws IOException {
         	final File tempFile = tempDir.resolve("test.hprof").toFile();
             assertThat(tempFile.createNewFile()).isTrue();
+
+            try (final FileOutputStream fos = new FileOutputStream(tempFile)) {
+                fos.write("JAVA PROFILE 1.0.2\0".getBytes(StandardCharsets.UTF_8)); // Datei-ID + Nullbyte
+                fos.write(new byte[]{0, 0, 0, 8});                                  // Identifier-Größe = 8
+                fos.write(new byte[8]);                                             // Timestamp (Hi/Lo)
+            }
 
             final HprofInputStream inStream = objectFactory.createHprofInputStream(tempFile, 8192);
 
@@ -154,14 +161,15 @@ class ObjectFactoryTest {
     class CreateAnonymizerRecordProcessorTests {
 
         @Test
-        @Disabled
         void shouldCreateAnonymizerRecordProcessorSuccessfully() throws IOException {
         	
         	final Logger logger = mock(Logger.class);
         	final ParamsMixin paramsMixin = mock(ParamsMixin.class);
 
+        	when(paramsMixin.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+
         	ObjectRegistrar.register(logger, paramsMixin);
-        	
+
         	final AnonymizerRecordProcessor processor = objectFactory.createAnonymizerRecordProcessor(
                     hprofInputStreamMock, 
                     hprofOutputStreamMock

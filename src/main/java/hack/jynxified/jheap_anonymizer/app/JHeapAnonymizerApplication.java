@@ -74,7 +74,7 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	public static void main(final String[] args)
     {
 		Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            System.out.print(String.format("\033[?25h"));
+            System.out.print("\033[?25h");
         }));
 		
     	System.exit(new CommandLine(new JHeapAnonymizerApplication()).execute(args));
@@ -134,7 +134,7 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 		logger.info("\t\t\t\t   STANDARD: Anonymizes live data.");
 		logger.info("\t\t\t\t   EXTENDED: Anonymizes live data, constants and static variable values.");
 		logger.info("\t\t\t\t   MAXIMUM : Anonymizes live data, constants, static variable values,");
-		logger.info("\t\t\t\t             and all internal names and values.");
+		logger.info("\t\t\t\t             and all class, method, and variable names.");
 		logger.info();
 		logger.info("\t\t\t\tIf this option is omitted, STANDARD is used by default.");
 		logger.info();
@@ -149,11 +149,10 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 		logger.info("  -v, --verbose\t\t\tOPTIONAL. Debug mode. Display detailed status information for each executed");
 		logger.info("\t\t\t\tprocessing step. Without this option, only some core information is displayed.");
 		logger.info();
-		logger.info("  -vv, --ultraverbose\t\tOPTIONAL. Trace mode. Display extremely detailed status");
-		logger.info("\t\t\t\tinformation for each executed processing step. Displays");
-		logger.info("\t\t\t\teven more information than -v | --verbose.");
+		logger.info("  -vv, --ultraverbose\t\tOPTIONAL. Trace mode. Display extremely detailed status information for each");
+		logger.info("\t\t\t\texecuted processing step. Displays even more information than -v | --verbose.");
 		logger.info();
-		logger.info("Licensed under ${BOLD}CC BY-NC-ND 4.0${NC} (https://creativecommons.org/licenses/by-nc-nd/4.0/)");
+		logger.info("Licensed under CC BY-NC-ND 4.0 (https://creativecommons.org/licenses/by-nc-nd/4.0/)");
 		logger.info();
 	}
 	

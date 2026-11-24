@@ -15,7 +15,6 @@ import java.lang.reflect.Field;
 import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -294,7 +293,7 @@ class AnonymizerRecordProcessorTest {
     class Utf8NamesAnonymizationTests {
 
         @Test
-        void shouldAnonymizeClassPathInUtf8RecordWhenLevelIsMaximum() throws IOException {
+        void shouldHashAndPrefixClassNameWhenIdentifierIsClassifiedAsClassName() throws IOException {
             when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
             when(inStreamMock.getIdentifierSize()).thenReturn(8);
             when(inStreamMock.readIdentifier()).thenReturn(42L);
@@ -305,6 +304,8 @@ class AnonymizerRecordProcessorTest {
             when(inStreamMock.read(originalPath.length())).thenReturn(originalPath.getBytes());
 
             AnonymizerRecordProcessor processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock);
+            processor.identifierKinds.put(42L, AnonymizerRecordProcessor.IdentifierKind.CLASS_NAME);
+
             processor.processUtf8Names(recordMock);
 
             ArgumentCaptor<byte[]> captor = ArgumentCaptor.forClass(byte[].class);
@@ -313,17 +314,69 @@ class AnonymizerRecordProcessorTest {
 
             assertThat(writtenUtf8)
                     .doesNotContain("com/example/MyClass")
-                    .hasSize(64); // SHA-256 hex length
+                    .startsWith("class_")
+                    .hasSize("class_".length() + 64); // prefix + SHA-256 hex length
         }
 
         @Test
-        @Disabled
-        void shouldKeepSignatureUnchangedInUtf8Record() throws IOException {
-            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+        void shouldHashAndPrefixMethodNameWhenIdentifierIsClassifiedAsMethodName() throws IOException {
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
             when(inStreamMock.getIdentifierSize()).thenReturn(8);
             when(inStreamMock.readIdentifier()).thenReturn(43L);
 
-            String signature = "Ljava/lang/String;";
+            String methodName = "doSomethingSensitive";
+            when(recordMock.getRecordType()).thenReturn(TopLevelRecordType.HPROF_UTF8);
+            when(recordMock.getBodySize()).thenReturn(8 + methodName.length());
+            when(inStreamMock.read(methodName.length())).thenReturn(methodName.getBytes());
+
+            AnonymizerRecordProcessor processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock);
+            processor.identifierKinds.put(43L, AnonymizerRecordProcessor.IdentifierKind.METHOD_NAME);
+
+            processor.processUtf8Names(recordMock);
+
+            ArgumentCaptor<byte[]> captor = ArgumentCaptor.forClass(byte[].class);
+            verify(outStreamMock).write(captor.capture());
+            String writtenUtf8 = new String(captor.getValue());
+
+            assertThat(writtenUtf8)
+                    .doesNotContain(methodName)
+                    .startsWith("method_")
+                    .hasSize("method_".length() + 64);
+        }
+
+        @Test
+        void shouldHashAndPrefixVariableNameWhenIdentifierIsClassifiedAsVariableName() throws IOException {
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
+            when(inStreamMock.getIdentifierSize()).thenReturn(8);
+            when(inStreamMock.readIdentifier()).thenReturn(44L);
+
+            String fieldName = "accountBalance";
+            when(recordMock.getRecordType()).thenReturn(TopLevelRecordType.HPROF_UTF8);
+            when(recordMock.getBodySize()).thenReturn(8 + fieldName.length());
+            when(inStreamMock.read(fieldName.length())).thenReturn(fieldName.getBytes());
+
+            AnonymizerRecordProcessor processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock);
+            processor.identifierKinds.put(44L, AnonymizerRecordProcessor.IdentifierKind.VARIABLE_NAME);
+
+            processor.processUtf8Names(recordMock);
+
+            ArgumentCaptor<byte[]> captor = ArgumentCaptor.forClass(byte[].class);
+            verify(outStreamMock).write(captor.capture());
+            String writtenUtf8 = new String(captor.getValue());
+
+            assertThat(writtenUtf8)
+                    .doesNotContain(fieldName)
+                    .startsWith("variable_")
+                    .hasSize("variable_".length() + 64);
+        }
+
+        @Test
+        void shouldHashSignatureLikeContentWithoutPreservingItWhenIdentifierIsUnclassified() throws IOException {
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
+            when(inStreamMock.getIdentifierSize()).thenReturn(8);
+            when(inStreamMock.readIdentifier()).thenReturn(45L);
+
+            String signature = "(Ljava/lang/String;I)V";
             when(recordMock.getRecordType()).thenReturn(TopLevelRecordType.HPROF_UTF8);
             when(recordMock.getBodySize()).thenReturn(8 + signature.length());
             when(inStreamMock.read(signature.length())).thenReturn(signature.getBytes());
@@ -335,14 +388,18 @@ class AnonymizerRecordProcessorTest {
             verify(outStreamMock).write(captor.capture());
             String writtenUtf8 = new String(captor.getValue());
 
-            assertThat(writtenUtf8).contains(signature);
+            // Unlike before, signatures are no longer special-cased: no prefix, since the method
+            // signature ID itself is never classified, and the original content is fully hashed away.
+            assertThat(writtenUtf8)
+                    .doesNotContain(signature)
+                    .hasSize(64);
         }
 
         @Test
-        void shouldAnonymizeArbitraryTextInUtf8RecordWithSha256() throws IOException {
+        void shouldAnonymizeArbitraryTextInUtf8RecordWithSha256WhenIdentifierIsUnclassified() throws IOException {
             when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
             when(inStreamMock.getIdentifierSize()).thenReturn(8);
-            when(inStreamMock.readIdentifier()).thenReturn(44L);
+            when(inStreamMock.readIdentifier()).thenReturn(46L);
 
             String arbitraryText = "Sensitive User Password123";
             when(recordMock.getRecordType()).thenReturn(TopLevelRecordType.HPROF_UTF8);
@@ -451,7 +508,7 @@ class AnonymizerRecordProcessorTest {
 
             AnonymizerRecordProcessor processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock);
 
-            assertThatThrownBy(() -> processor.processInstanceDump())
+            assertThatThrownBy(processor::processInstanceDump)
                     .isInstanceOf(IOException.class)
                     .hasMessageContaining("Class dump for class ID 101 is missing");
         }
@@ -469,10 +526,12 @@ class AnonymizerRecordProcessorTest {
                 "6, 4",   // FLOAT
                 "10, 4",  // INTEGER
                 "7, 8",   // DOUBLE
-                "11, 8"   // LONG
-                // TODO: OBJECT
+                "11, 8",  // LONG
+                "2, 8"    // OBJECT
         })
         void shouldReturnCorrectDataTypeSizes(byte dataType, int expectedSize) throws IOException {
+            when(inStreamMock.getIdentifierSize()).thenReturn(8);
+
             AnonymizerRecordProcessor processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock);
 
             int size = processor.getDataTypeSize(dataType);
