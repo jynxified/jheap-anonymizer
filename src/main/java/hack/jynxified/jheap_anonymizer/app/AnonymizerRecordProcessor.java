@@ -766,7 +766,7 @@ public class AnonymizerRecordProcessor {
     	outStream.writeByte(elementType);
 
     	final int elementDataSize = getDataTypeSize(elementType);
-    	final int arrayValueBytesInTotal = numberOfElements * elementDataSize;
+    	final long arrayValueBytesInTotal = (long) numberOfElements * elementDataSize;
 
     	inStream.skip(arrayValueBytesInTotal);
     	
@@ -850,10 +850,10 @@ public class AnonymizerRecordProcessor {
 	 * @param numBytes The number of anonymized bytes to write to the target file.
 	 * @throws IOException If an error occurs while writing the anonymized data.
 	 */
-	protected void writeAnonymizedData(final int numBytes) throws IOException {
-	
-		for(int j=0; j < numBytes;) {
-			final int bytesToWrite = Math.min((numBytes - j), anonymizedDataBuffer.length);
+	protected void writeAnonymizedData(final long numBytes) throws IOException {
+
+		for(long j=0; j < numBytes;) {
+			final int bytesToWrite = (int) Math.min((numBytes - j), anonymizedDataBuffer.length);
 			outStream.write(anonymizedDataBuffer, 0, bytesToWrite);
 			j += bytesToWrite;
 		}

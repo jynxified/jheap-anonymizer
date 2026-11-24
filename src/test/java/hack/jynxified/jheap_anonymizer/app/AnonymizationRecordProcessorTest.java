@@ -487,6 +487,29 @@ class AnonymizerRecordProcessorTest {
         }
 
         @Test
+        void shouldNotOverflowWhenComputingTotalBytesForLargePrimitiveArray() throws IOException {
+            // numberOfElements * elementDataSize exceeds Integer.MAX_VALUE (2_400_000_000 > 2_147_483_647),
+            // which previously wrapped around to a negative int and silently corrupted the skip/anonymization size.
+            final int numberOfElements = 300_000_000;
+            final long expectedTotalBytes = 2_400_000_000L; // numberOfElements * 8 (LONG), computed in long arithmetic
+
+            when(inStreamMock.readIdentifier()).thenReturn(999L);
+            when(inStreamMock.readInt()).thenReturn(1, numberOfElements);
+            when(inStreamMock.readByte()).thenReturn((byte) DataType.LONG.getTypeId());
+
+            AnonymizerRecordProcessor processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock);
+            processor.processPrimitiveArrayDump();
+
+            assertThat(processor.getTotalBytesAnonymized()).isEqualTo(expectedTotalBytes);
+            verify(inStreamMock).skip(expectedTotalBytes);
+
+            ArgumentCaptor<Integer> lengthCaptor = ArgumentCaptor.forClass(Integer.class);
+            verify(outStreamMock, atLeastOnce()).write(any(byte[].class), anyInt(), lengthCaptor.capture());
+            long totalBytesWritten = lengthCaptor.getAllValues().stream().mapToLong(Integer::longValue).sum();
+            assertThat(totalBytesWritten).isEqualTo(expectedTotalBytes);
+        }
+
+        @Test
         void shouldProcessObjectArrayDumpWithoutAnonymization() throws IOException {
             when(inStreamMock.readIdentifier()).thenReturn(100L, 200L, 300L, 400L);
             when(inStreamMock.readInt()).thenReturn(1, 2);
