@@ -285,13 +285,13 @@ public class AnonymizerRecordProcessor {
 		scanStream.skipInt();        // Instance size in bytes
 
 		final short constantPoolSize = scanStream.readShort();
-		for (short i = 0; i < constantPoolSize; i++) {
+		for (int i = 0; i < Short.toUnsignedInt(constantPoolSize); i++) {
 			scanStream.skipShort();                             // Constant pool index
 			scanStream.skip(getDataTypeSize(scanStream.readByte())); // Constant value
 		}
 
 		final short numberOfStaticFields = scanStream.readShort();
-		for (short i = 0; i < numberOfStaticFields; i++) {
+		for (int i = 0; i < Short.toUnsignedInt(numberOfStaticFields); i++) {
 
 			final long staticFieldNameId = scanStream.readIdentifier(); // Static field name string ID
 			identifierKinds.put(staticFieldNameId, IdentifierKind.VARIABLE_NAME);
@@ -300,7 +300,7 @@ public class AnonymizerRecordProcessor {
 		}
 
 		final short numberOfInstanceFields = scanStream.readShort();
-		for (short i = 0; i < numberOfInstanceFields; i++) {
+		for (int i = 0; i < Short.toUnsignedInt(numberOfInstanceFields); i++) {
 
 			final long instanceFieldNameId = scanStream.readIdentifier(); // Instance field name string ID
 			identifierKinds.put(instanceFieldNameId, IdentifierKind.VARIABLE_NAME);
@@ -562,12 +562,13 @@ public class AnonymizerRecordProcessor {
 	 */
 	protected void processClassDumpConstantPool() throws IOException {
 		
-		final short constantPoolSize = inStream.readShort(); // Number of constant values
-		outStream.writeShort(constantPoolSize);
+		final short constantPoolSizeRaw = inStream.readShort(); // Number of constant values
+		final int constantPoolSize = Short.toUnsignedInt(constantPoolSizeRaw);
+		outStream.writeShort(constantPoolSizeRaw);
 
 		int constantPoolTotalBytes = 0;
 		int constantPoolAnonymizedBytes = 0;
-		for(short i=0; i < constantPoolSize; i++) {
+		for(int i=0; i < constantPoolSize; i++) {
 			
 			outStream.writeShort(inStream.readShort()); // Constant pool index of value
 			
@@ -602,13 +603,14 @@ public class AnonymizerRecordProcessor {
 	 */
 	protected void processClassDumpStaticFields() throws IOException {
 		
-		final short numberOfStaticFields = inStream.readShort(); // Number of static fields
-		outStream.writeShort(numberOfStaticFields);
+		final short numberOfStaticFieldsRaw = inStream.readShort(); // Number of static fields
+		final int numberOfStaticFields = Short.toUnsignedInt(numberOfStaticFieldsRaw);
+		outStream.writeShort(numberOfStaticFieldsRaw);
 		
 		final byte[] staticFieldTypes = new byte[numberOfStaticFields];
 		int staticFieldsTotalBytes = 0;
 		int staticFieldsAnonymizedBytes = 0;
-		for(short i=0; i < numberOfStaticFields; i++) {
+		for(int i=0; i < numberOfStaticFields; i++) {
 			
 			outStream.writeIdentifier(inStream.readIdentifier()); // Static field name string ID
 			
@@ -650,8 +652,9 @@ public class AnonymizerRecordProcessor {
 	protected void processClassDumpInstanceVariables(final long classObjectId, final long superClassObjectId)
 			throws IOException {
 		
-		final short numberOfInstanceFields = inStream.readShort(); // Number of instance fields
-		outStream.writeShort(numberOfInstanceFields);
+		final short numberOfInstanceFieldsRaw = inStream.readShort(); // Number of instance fields
+		final int numberOfInstanceFields = Short.toUnsignedInt(numberOfInstanceFieldsRaw);
+		outStream.writeShort(numberOfInstanceFieldsRaw);
 
 		final byte[] instanceFieldTypes = new byte[numberOfInstanceFields];
 		for(int i=0; i < numberOfInstanceFields; i++) {
