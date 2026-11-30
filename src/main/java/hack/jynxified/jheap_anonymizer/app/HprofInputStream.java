@@ -1,7 +1,9 @@
 package hack.jynxified.jheap_anonymizer.app;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.EOFException;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -12,28 +14,31 @@ import java.nio.charset.StandardCharsets;
 public class HprofInputStream implements AutoCloseable {
 
     private static final String HPROF_FILE_ID = "JAVA PROFILE";
-    
-    private final BufferedInputStream inputStream;
-    
+
+    private final InputStream sourceStream;
+    private BufferedInputStream inputStream;
+
     private final int bufferSize;
     private final String fileId;
     private final int identifierSize;
 
     private boolean isWithinSubRecordArea = false;
     private long bytesReadInTotal = 0;
-    
+
     /**
      * Creates a new instance of the class.
      *
-     * @param stream the original stream to be used for reading
+     * @param stream the original stream to be used for reading; to support {@link #clear()}, it must be either a
+     *        {@link FileInputStream} or a {@link ByteArrayInputStream} positioned at the start of the dump
      * @param bufferSize the size of the read buffer to use; a buffer size of about 1 MB
      *        is recommended to significantly increase performance, especially with large dumps
      * @throws IOException if the source file is not a valid heap dump file or contains errors
      */
     public HprofInputStream(final InputStream stream, final int bufferSize) throws IOException {
 
+        sourceStream = stream;
         inputStream = new BufferedInputStream(stream, bufferSize);
-        
+
         this.bufferSize = bufferSize;
 
         // Read the file identifier (must end with a null byte). If it exceeds 50 characters,
@@ -48,10 +53,42 @@ public class HprofInputStream implements AutoCloseable {
         if (identifierSize < 1) {
             throw new IOException("File contains invalid identifier size of " + identifierSize + " byte(s)");
         }
-        
+
         skip(8); // Creation timestamp (Hi/Lo word)
     }
-    
+
+    /**
+     * Resets the stream to the start of the heap dump, so that the entire dump can be read again from the beginning.
+     * Afterwards, the stream is in the same state as directly after construction: the file header has been read,
+     * {@link #nextRecord()} returns the first record, and {@link #getBytesReadInTotal()} only counts the header bytes.
+     *
+     * @throws IOException if the underlying stream cannot be reset (only {@link FileInputStream} and
+     *         {@link ByteArrayInputStream} are supported), or if the file header can no longer be read or has changed
+     */
+    public void clear() throws IOException {
+
+        if (sourceStream instanceof FileInputStream fileStream) {
+            fileStream.getChannel().position(0);
+        } else if (sourceStream instanceof ByteArrayInputStream byteArrayStream) {
+            byteArrayStream.reset(); // Returns to the mark, which is the initial position unless mark() was called.
+        } else {
+            throw new IOException("Stream of type " + sourceStream.getClass().getName() + " cannot be reset");
+        }
+
+        // Discard all data already buffered from the previous position.
+        inputStream = new BufferedInputStream(sourceStream, bufferSize);
+        bytesReadInTotal = 0;
+        isWithinSubRecordArea = false;
+
+        final String currentFileId = readString(50);
+        final int currentIdentifierSize = readInt();
+        if (!fileId.equals(currentFileId) || identifierSize != currentIdentifierSize) {
+            throw new IOException("File header has changed since the stream was opened");
+        }
+
+        skip(8); // Creation timestamp (Hi/Lo word)
+    }
+
     /**
      * Returns the header information of the next dump segment from the source file. This can be
      * either a top-level record or a sub-level record. Both record types are handled identically,

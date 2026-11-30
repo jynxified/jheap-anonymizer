@@ -12,14 +12,21 @@ import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -160,6 +167,179 @@ class JHeapAnonymizerApplicationTest {
                                 .contains("_STANDARD_")
                                 .endsWith("_input.hprof"));
             }
+        }
+    }
+
+    /**
+     * End-to-end tests of {@code processHeapDumps()} with a small but complete in-memory heap dump: the identifier
+     * pre-scan (only at MAXIMUM level) and the progress bar.
+     */
+    @Nested
+    class HeapDumpProcessingTests {
+
+        private static final Pattern PROGRESS_PATTERN = Pattern.compile("\u001B\\[\\?25l\\s*(-?\\d+) % \\|(=*)\\|");
+
+        private static final String CLASS_NAME = "com/example/Secret";
+        private static final String METHOD_NAME = "doWork";
+        private static final String FIELD_NAME = "password";
+        private static final String SIGNATURE = "()V";
+
+        private Path destinationDir;
+        private Path inputFile;
+
+        @BeforeEach
+        void setUpDump(@TempDir final Path tempDir) throws Exception {
+            destinationDir = Files.createDirectory(tempDir.resolve("dest"));
+            inputFile = tempDir.resolve("input.hprof");
+
+            final long classId = 100L;
+            final byte[] dump = new HprofTestDumpBuilder()
+                    .utf8(1L, CLASS_NAME)
+                    .utf8(2L, METHOD_NAME)
+                    .utf8(3L, SIGNATURE)
+                    .utf8(4L, FIELD_NAME)
+                    .loadClass(1, classId, 1L)
+                    .frame(10L, 2L, 3L, 0L)
+                    .heapDumpSegment(
+                            HprofTestDumpBuilder.gcRootUnknown(200L),
+                            HprofTestDumpBuilder.classDump(classId, 0L, new long[0], new long[] { 4L }),
+                            HprofTestDumpBuilder.instanceDump(200L, classId, 4711),
+                            HprofTestDumpBuilder.intArrayDump(300L, 1, 2, 3),
+                            HprofTestDumpBuilder.objectArrayDump(400L, 401L, 200L))
+                    .heapDumpEnd()
+                    .build();
+            Files.write(inputFile, dump);
+
+            when(paramsMixinMock.getDestinationPath()).thenReturn(destinationDir);
+            when(paramsMixinMock.getHeapDumpFiles()).thenReturn(List.of(inputFile.toFile()));
+        }
+
+        private byte[] readSingleOutputFile() throws Exception {
+            try (var files = Files.list(destinationDir)) {
+                final List<Path> outputFiles = files.toList();
+                assertThat(outputFiles).hasSize(1);
+                return Files.readAllBytes(outputFiles.get(0));
+            }
+        }
+
+        private static String sha256Hex(final String text) throws Exception {
+            return HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+        }
+
+        private List<Integer> progressPercentages() {
+            return progressPercentages(outBuffer.toString());
+        }
+
+        private List<Integer> progressPercentages(final String text) {
+            final List<Integer> percentages = new ArrayList<>();
+            final Matcher matcher = PROGRESS_PATTERN.matcher(text);
+            while (matcher.find()) {
+                final int percentage = Integer.parseInt(matcher.group(1));
+                assertThat(matcher.group(2)).hasSize(Math.max(percentage, 0));
+                percentages.add(percentage);
+            }
+            return percentages;
+        }
+
+        @Test
+        void shouldPrefixAnonymizedNamesAccordingToPrescanAtMaximumLevel() throws Exception {
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
+
+            final int exitCode = app.call();
+
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+            assertThat(outBuffer.toString()).contains("Pre-scanning heap dump to classify identifiers...");
+
+            final String output = new String(readSingleOutputFile(), StandardCharsets.ISO_8859_1);
+            assertThat(output)
+                    .contains("class_" + sha256Hex(CLASS_NAME))
+                    .contains("method_" + sha256Hex(METHOD_NAME))
+                    .contains("variable_" + sha256Hex(FIELD_NAME))
+                    .contains(sha256Hex(SIGNATURE))
+                    .doesNotContain("_" + sha256Hex(SIGNATURE))
+                    .doesNotContain(CLASS_NAME, METHOD_NAME, FIELD_NAME);
+        }
+
+        @ParameterizedTest
+        @EnumSource(value = AnonymizationLevel.class, names = { "STANDARD", "EXTENDED" })
+        void shouldNotPrescanAndKeepNamesBelowMaximumLevel(final AnonymizationLevel level) throws Exception {
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(level);
+
+            final int exitCode = app.call();
+
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+            assertThat(outBuffer.toString()).doesNotContain("Pre-scanning");
+
+            final String output = new String(readSingleOutputFile(), StandardCharsets.ISO_8859_1);
+            assertThat(output)
+                    .contains(CLASS_NAME, METHOD_NAME, FIELD_NAME)
+                    .doesNotContain("class_", "method_", "variable_");
+        }
+
+        @Test
+        void shouldShowMonotonicProgressBetweenZeroAndHundredPercentWithoutFailing() throws Exception {
+            // Regression test: with swapped arguments (file size / bytes read), the percentage overflowed the byte
+            // range, became negative and "=".repeat() threw an IllegalArgumentException.
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+
+            final int exitCode = app.call();
+
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+
+            final List<Integer> percentages = progressPercentages();
+            assertThat(percentages)
+                    .isNotEmpty()
+                    .allSatisfy(percentage -> assertThat(percentage).isBetween(0, 100))
+                    .isSorted();
+            // The last record (HPROF_HEAP_DUMP_END) has an empty body, so the whole file has been read at that point.
+            assertThat(percentages.get(percentages.size() - 1)).isEqualTo(100);
+        }
+
+        @Test
+        void shouldShowSeparateCompleteProgressBarsForPrescanAndProcessingAtMaximumLevel() throws Exception {
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
+
+            final int exitCode = app.call();
+
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+
+            // Each progress bar is completed by reactivating the cursor followed by a line break.
+            final String output = outBuffer.toString();
+            final String afterPrescanStart = output.substring(output.indexOf("Pre-scanning heap dump"));
+            final String[] progressBars = afterPrescanStart.split("\u001B\\[\\?25h\n");
+            assertThat(progressBars).hasSizeGreaterThanOrEqualTo(3); // Pre-scan, processing, remaining output
+
+            for (final String progressBar : List.of(progressBars[0], progressBars[1])) {
+                final List<Integer> percentages = progressPercentages(progressBar);
+                assertThat(percentages)
+                        .isNotEmpty()
+                        .allSatisfy(percentage -> assertThat(percentage).isBetween(0, 100))
+                        .isSorted();
+                assertThat(percentages.get(percentages.size() - 1)).isEqualTo(100);
+            }
+
+            // Both passes show one progress update per record; the reset stream yields the same records again.
+            assertThat(progressPercentages(progressBars[0])).isEqualTo(progressPercentages(progressBars[1]));
+
+            // The statistics refer to the regular pass only, i.e. the file is not counted twice.
+            assertThat(output).contains(String.format("of %d byte(s) were anonymized", Files.size(inputFile)));
+        }
+
+        @Test
+        void shouldNotShowProgressBarInVerboseMode() throws Exception {
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+            when(paramsMixinMock.isVerboseMode()).thenReturn(true);
+
+            final int exitCode = app.call();
+
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+            assertThat(progressPercentages()).isEmpty();
         }
     }
 

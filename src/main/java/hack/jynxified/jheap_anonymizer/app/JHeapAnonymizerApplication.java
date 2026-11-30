@@ -215,28 +215,45 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	
 	    		// Process all records of the heap dump.
 	    		final AnonymizerRecordProcessor processor = objFactory.createAnonymizerRecordProcessor(inStream, outStream);
+
+	    		// UTF-8 names are only anonymized starting at MAXIMUM level; only then is the identifier classification
+	    		// needed. It requires an additional pass over the whole file, since the UTF-8 string table precedes the
+	    		// records referencing it. Afterwards, the same stream is reset for the regular pass.
+	    		if (anonymizationLevel.isAtLeast(AnonymizationLevel.MAXIMUM)) {
+
+	    			logger.info("Pre-scanning heap dump to classify identifiers...");
+
+	    			while(true) {
+
+	    				final HprofRecord record = inStream.nextRecord();
+	    				if( record == null ) {
+	    					finishProgressBar();
+	    					break;
+	    				}
+
+	    				showProgressBar(inStream.getBytesReadInTotal(), inHprofFile.length());
+
+	    				processor.prescanDumpRecord(record);
+	    			}
+
+	    			inStream.clear();
+	    		}
+
 	    		long recordCntr = 0;
-	
+
+				logger.info("Anonymizing heap dump...");
+
 	    		while(true) {
-	
+
 	    			final HprofRecord record = inStream.nextRecord();
 	    			if( record == null ) {
-	    				
-	    				if (!params.isVerboseMode() && !params.isUltraVerboseMode() ) {
-	    	    			logger.status("\033[?25h\n"); // Reactivate cursor...
-	    	    		}
-	    				
+	    				finishProgressBar();
 	    				break;
 	    			}
 
 	        		recordCntr++;
 
-		    		final long currentBytesRead = inStream.getBytesReadInTotal();
-		    		final byte currentProcessedPercentage = BigDecimal.valueOf(((double) currentBytesRead / (double) inHprofFile.length()) * 100).setScale(0, RoundingMode.HALF_UP).byteValue();
-		    		
-		    		if( !params.isVerboseMode() && !params.isUltraVerboseMode() ) {
-		    			logger.status(" \033[?25l%3d %% |%s|\r", currentProcessedPercentage, "=".repeat(currentProcessedPercentage)); // Progress bar with deactivated cursor.
-		    		}
+					showProgressBar(inStream.getBytesReadInTotal(), inHprofFile.length());
 
 	        		processor.processDumpRecord(record);
 	    		}
@@ -262,4 +279,24 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
     	logger.info("%d heap dump(s) processed in total.", inHprofCntr);
     	logger.info();
     }
+
+	private void showProgressBar(final long currentValue, final long totalValue)
+	{
+		final byte processedPercentage = BigDecimal.valueOf(((double) currentValue / (double) totalValue) * 100).setScale(0, RoundingMode.HALF_UP).byteValue();
+
+		if( !params.isVerboseMode() && !params.isUltraVerboseMode() ) {
+			logger.status(" \033[?25l%3d %% |%s|\r", processedPercentage, "=".repeat(processedPercentage)); // Progress bar with deactivated cursor.
+		}
+	}
+
+	/**
+	 * Completes a progress bar shown via {@link #showProgressBar(long, long)}: reactivates the cursor and moves to the
+	 * next line, so that a subsequent progress bar does not overwrite (and partially leave behind) the previous one.
+	 */
+	private void finishProgressBar()
+	{
+		if( !params.isVerboseMode() && !params.isUltraVerboseMode() ) {
+			logger.status("\033[?25h\n"); // Reactivate cursor...
+		}
+	}
 }

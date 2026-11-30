@@ -30,7 +30,7 @@ public class AnonymizerRecordProcessor {
 
 	/**
 	 * The role a UTF-8 string ID plays elsewhere in the dump, as determined by
-	 * {@link #prescanIdentifierKinds(HprofInputStream)}. Used to tag an otherwise completely
+	 * {@link #prescanDumpRecord(HprofRecord)}. Used to tag an otherwise completely
 	 * opaque SHA-256 hash with a fixed, recognizable prefix so that anonymized names can still be
 	 * identified as a class name, method name, or variable (field) name.
 	 */
@@ -159,7 +159,7 @@ public class AnonymizerRecordProcessor {
 	 * for signatures or other "harmless-looking" content. This preserves comparability (identical values result in
 	 * identical checksums) without allowing the original value to be inferred.</p>
 	 *
-	 * <p>If {@link #prescanIdentifierKinds(HprofInputStream)} has determined that this name ID is used elsewhere in the
+	 * <p>If {@link #prescanDumpRecord(HprofRecord)} has determined that this name ID is used elsewhere in the
 	 * dump as a class name, method name, or variable (field) name, the checksum is tagged with a fixed, matching prefix
 	 * ({@code class_}, {@code method_}, {@code variable_}). This keeps the anonymized value recognizable as what it
 	 * originally represented, even though its actual content can no longer be inferred.</p>
@@ -190,78 +190,71 @@ public class AnonymizerRecordProcessor {
 	}
 
 	/**
-	 * <p>Scans an entire heap dump once, purely to determine how each UTF-8 string ID is used elsewhere in the dump:
+	 * <p>Pre-scans a single HPROF record, purely to determine how each UTF-8 string ID is used elsewhere in the dump:
 	 * as a class name (via {@code HPROF_LOAD_CLASS}), as a method name (via {@code HPROF_FRAME}), or as a variable/field
-	 * name (via the static and instance field entries of {@code HPROF_GC_CLASS_DUMP}). Nothing is written to any output
-	 * stream; values are only skipped over.</p>
+	 * name (via the static and instance field entries of {@code HPROF_GC_CLASS_DUMP}). Nothing is written to the output
+	 * stream; the record body is only read from the input stream or skipped over.</p>
 	 *
 	 * <p>This scan is required because the UTF-8 string table always precedes the records that reference it, so this
 	 * classification cannot be derived during the single, regular forward pass used by {@link #processDumpRecord(HprofRecord)}.
-	 * The caller must therefore invoke this method with a stream positioned at the start of the same dump, before the
-	 * regular pass—driven by a separate stream instance—begins.</p>
+	 * The caller must therefore pass every record of the dump to this method first, then reset the input stream via
+	 * {@link HprofInputStream#clear()}, and only then start the regular pass on the same stream.</p>
 	 *
-	 * @param scanStream A stream reading from the start of the same heap dump file that is to be anonymized. Only read
-	 *                    from, never written to.
-	 * @throws IOException If an error occurs while reading from the scan stream.
+	 * @param record The record to pre-scan, as just returned by {@link HprofInputStream#nextRecord()}.
+	 * @throws IOException If an error occurs while reading from the input stream.
 	 */
-	protected void prescanIdentifierKinds(final HprofInputStream scanStream) throws IOException {
+	public void prescanDumpRecord(final HprofRecord record) throws IOException {
 
-		HprofRecord scanRecord;
-		while ((scanRecord = scanStream.nextRecord()) != null) {
-
-			if (scanRecord.isType(TopLevelRecordType.HPROF_LOAD_CLASS)) {
-				prescanLoadClass(scanStream);
-			} else if (scanRecord.isType(TopLevelRecordType.HPROF_FRAME)) {
-				prescanFrame(scanStream);
-			} else if (scanRecord.isType(SubLevelRecordType.HPROF_GC_CLASS_DUMP)) {
-				prescanClassDump(scanStream);
-			} else if (scanRecord.isType(SubLevelRecordType.HPROF_GC_INSTANCE_DUMP)) {
-				prescanInstanceDump(scanStream);
-			} else if (scanRecord.isType(SubLevelRecordType.HPROF_GC_OBJ_ARRAY_DUMP)) {
-				prescanObjectArrayDump(scanStream);
-			} else if (scanRecord.isType(SubLevelRecordType.HPROF_GC_PRIM_ARRAY_DUMP)) {
-				prescanPrimitiveArrayDump(scanStream);
-			} else if (scanRecord.isSubRecord()) {
-				prescanSimpleGcRoot(scanStream, scanRecord.getRecordType());
-			} else if (!scanRecord.isType(TopLevelRecordType.HPROF_HEAP_DUMP, TopLevelRecordType.HPROF_HEAP_DUMP_SEGMENT)) {
-				scanStream.skip(scanRecord.getBodySize());
-			}
+		if (record.isType(TopLevelRecordType.HPROF_LOAD_CLASS)) {
+			prescanLoadClass();
+		} else if (record.isType(TopLevelRecordType.HPROF_FRAME)) {
+			prescanFrame();
+		} else if (record.isType(SubLevelRecordType.HPROF_GC_CLASS_DUMP)) {
+			prescanClassDump();
+		} else if (record.isType(SubLevelRecordType.HPROF_GC_INSTANCE_DUMP)) {
+			prescanInstanceDump();
+		} else if (record.isType(SubLevelRecordType.HPROF_GC_OBJ_ARRAY_DUMP)) {
+			prescanObjectArrayDump();
+		} else if (record.isType(SubLevelRecordType.HPROF_GC_PRIM_ARRAY_DUMP)) {
+			prescanPrimitiveArrayDump();
+		} else if (record.isSubRecord()) {
+			prescanSimpleGcRoot(record.getRecordType());
+		} else if (!record.isType(TopLevelRecordType.HPROF_HEAP_DUMP, TopLevelRecordType.HPROF_HEAP_DUMP_SEGMENT)) {
+			inStream.skip(record.getBodySize());
 		}
 	}
 
 	/**
 	 * Reads a {@code HPROF_LOAD_CLASS} record far enough to classify its class name string ID as {@link IdentifierKind#CLASS_NAME}.
 	 *
-	 * @param scanStream The stream to read the record body from.
-	 * @throws IOException If an error occurs while reading from the scan stream.
+	 * @throws IOException If an error occurs while reading from the input stream.
 	 */
-	private void prescanLoadClass(final HprofInputStream scanStream) throws IOException {
+	private void prescanLoadClass() throws IOException {
 
-		scanStream.skipInt();        // Class serial number
-		scanStream.skipIdentifier(); // Class object ID
-		scanStream.skipInt();        // Stack trace serial number
+		inStream.skipInt();        // Class serial number
+		inStream.skipIdentifier(); // Class object ID
+		inStream.skipInt();        // Stack trace serial number
 
-		final long classNameId = scanStream.readIdentifier(); // Class name string ID
+		final long classNameId = inStream.readIdentifier(); // Class name string ID
 		identifierKinds.put(classNameId, IdentifierKind.CLASS_NAME);
 	}
 
 	/**
 	 * Reads a {@code HPROF_FRAME} record far enough to classify its method name string ID as {@link IdentifierKind#METHOD_NAME}.
 	 *
-	 * @param scanStream The stream to read the record body from.
-	 * @throws IOException If an error occurs while reading from the scan stream.
+	 * @throws IOException If an error occurs while reading from the input stream.
 	 */
-	private void prescanFrame(final HprofInputStream scanStream) throws IOException {
+	private void prescanFrame() throws IOException {
 
-		scanStream.skipIdentifier(); // Stack frame ID
+		inStream.skipIdentifier(); // Stack frame ID
 
-		final long methodNameId = scanStream.readIdentifier(); // Method name string ID
+		final long methodNameId = inStream.readIdentifier(); // Method name string ID
 		identifierKinds.put(methodNameId, IdentifierKind.METHOD_NAME);
 
-		scanStream.skipIdentifier(); // Method signature string ID
-		scanStream.skipIdentifier(); // Source file name string ID
-		scanStream.skipInt();        // Class serial number
-		scanStream.skipInt();        // Line number
+		inStream.skipIdentifier(); // Method signature string ID
+		inStream.skipIdentifier(); // Source file name string ID
+		inStream.skipInt();        // Class serial number
+		inStream.skipInt();        // Line number
 	}
 
 	/**
@@ -269,43 +262,42 @@ public class AnonymizerRecordProcessor {
 	 * instance field as {@link IdentifierKind#VARIABLE_NAME}. All constant pool and static field values are skipped,
 	 * since only the field names—not their values—are relevant for this classification.
 	 *
-	 * @param scanStream The stream to read the sub-record body from.
-	 * @throws IOException If an error occurs while reading from the scan stream.
+	 * @throws IOException If an error occurs while reading from the input stream.
 	 */
-	private void prescanClassDump(final HprofInputStream scanStream) throws IOException {
+	private void prescanClassDump() throws IOException {
 
-		scanStream.skipIdentifier(); // Class object ID
-		scanStream.skipInt();        // Stack trace serial number
-		scanStream.skipIdentifier(); // Super class object ID
-		scanStream.skipIdentifier(); // Class loader object ID
-		scanStream.skipIdentifier(); // Signers object ID
-		scanStream.skipIdentifier(); // Protection domain object ID
-		scanStream.skipIdentifier(); // Reserved #1
-		scanStream.skipIdentifier(); // Reserved #2
-		scanStream.skipInt();        // Instance size in bytes
+		inStream.skipIdentifier(); // Class object ID
+		inStream.skipInt();        // Stack trace serial number
+		inStream.skipIdentifier(); // Super class object ID
+		inStream.skipIdentifier(); // Class loader object ID
+		inStream.skipIdentifier(); // Signers object ID
+		inStream.skipIdentifier(); // Protection domain object ID
+		inStream.skipIdentifier(); // Reserved #1
+		inStream.skipIdentifier(); // Reserved #2
+		inStream.skipInt();        // Instance size in bytes
 
-		final short constantPoolSize = scanStream.readShort();
+		final short constantPoolSize = inStream.readShort();
 		for (int i = 0; i < Short.toUnsignedInt(constantPoolSize); i++) {
-			scanStream.skipShort();                             // Constant pool index
-			scanStream.skip(getDataTypeSize(scanStream.readByte())); // Constant value
+			inStream.skipShort();                             // Constant pool index
+			inStream.skip(getDataTypeSize(inStream.readByte())); // Constant value
 		}
 
-		final short numberOfStaticFields = scanStream.readShort();
+		final short numberOfStaticFields = inStream.readShort();
 		for (int i = 0; i < Short.toUnsignedInt(numberOfStaticFields); i++) {
 
-			final long staticFieldNameId = scanStream.readIdentifier(); // Static field name string ID
+			final long staticFieldNameId = inStream.readIdentifier(); // Static field name string ID
 			identifierKinds.put(staticFieldNameId, IdentifierKind.VARIABLE_NAME);
 
-			scanStream.skip(getDataTypeSize(scanStream.readByte())); // Static field value
+			inStream.skip(getDataTypeSize(inStream.readByte())); // Static field value
 		}
 
-		final short numberOfInstanceFields = scanStream.readShort();
+		final short numberOfInstanceFields = inStream.readShort();
 		for (int i = 0; i < Short.toUnsignedInt(numberOfInstanceFields); i++) {
 
-			final long instanceFieldNameId = scanStream.readIdentifier(); // Instance field name string ID
+			final long instanceFieldNameId = inStream.readIdentifier(); // Instance field name string ID
 			identifierKinds.put(instanceFieldNameId, IdentifierKind.VARIABLE_NAME);
 
-			scanStream.skipByte(); // Instance field data type (no value follows here, only metadata)
+			inStream.skipByte(); // Instance field data type (no value follows here, only metadata)
 		}
 	}
 
@@ -314,51 +306,48 @@ public class AnonymizerRecordProcessor {
 	 * layout does not need to be resolved here, since the record already states the total number of value bytes
 	 * that follow.
 	 *
-	 * @param scanStream The stream to read the sub-record body from.
-	 * @throws IOException If an error occurs while reading from the scan stream.
+	 * @throws IOException If an error occurs while reading from the input stream.
 	 */
-	private void prescanInstanceDump(final HprofInputStream scanStream) throws IOException {
+	private void prescanInstanceDump() throws IOException {
 
-		scanStream.skipIdentifier(); // Object ID
-		scanStream.skipInt();        // Stack trace serial number
-		scanStream.skipIdentifier(); // Class object ID
+		inStream.skipIdentifier(); // Object ID
+		inStream.skipInt();        // Stack trace serial number
+		inStream.skipIdentifier(); // Class object ID
 
-		final int bytesThatFollow = scanStream.readInt(); // Number of bytes that follow
-		scanStream.skip(bytesThatFollow);
+		final int bytesThatFollow = inStream.readInt(); // Number of bytes that follow
+		inStream.skip(bytesThatFollow);
 	}
 
 	/**
 	 * Skips over a {@code HPROF_GC_OBJ_ARRAY_DUMP} sub-record.
 	 *
-	 * @param scanStream The stream to read the sub-record body from.
-	 * @throws IOException If an error occurs while reading from the scan stream.
+	 * @throws IOException If an error occurs while reading from the input stream.
 	 */
-	private void prescanObjectArrayDump(final HprofInputStream scanStream) throws IOException {
+	private void prescanObjectArrayDump() throws IOException {
 
-		scanStream.skipIdentifier(); // Object array ID
-		scanStream.skipInt();        // Stack trace serial number
+		inStream.skipIdentifier(); // Object array ID
+		inStream.skipInt();        // Stack trace serial number
 
-		final int numberOfElements = scanStream.readInt(); // Number of elements in array
-		scanStream.skipIdentifier(); // Array class object ID
+		final int numberOfElements = inStream.readInt(); // Number of elements in array
+		inStream.skipIdentifier(); // Array class object ID
 
-		scanStream.skip((long) numberOfElements * scanStream.getIdentifierSize());
+		inStream.skip((long) numberOfElements * inStream.getIdentifierSize());
 	}
 
 	/**
 	 * Skips over a {@code HPROF_GC_PRIM_ARRAY_DUMP} sub-record.
 	 *
-	 * @param scanStream The stream to read the sub-record body from.
-	 * @throws IOException If an error occurs while reading from the scan stream.
+	 * @throws IOException If an error occurs while reading from the input stream.
 	 */
-	private void prescanPrimitiveArrayDump(final HprofInputStream scanStream) throws IOException {
+	private void prescanPrimitiveArrayDump() throws IOException {
 
-		scanStream.skipIdentifier(); // Array object ID
-		scanStream.skipInt();        // Stack trace serial number
+		inStream.skipIdentifier(); // Array object ID
+		inStream.skipInt();        // Stack trace serial number
 
-		final int numberOfElements = scanStream.readInt(); // Number of array elements
-		final byte elementType = scanStream.readByte();     // Array value data type
+		final int numberOfElements = inStream.readInt(); // Number of array elements
+		final byte elementType = inStream.readByte();     // Array value data type
 
-		scanStream.skip((long) numberOfElements * getDataTypeSize(elementType));
+		inStream.skip((long) numberOfElements * getDataTypeSize(elementType));
 	}
 
 	/**
@@ -367,28 +356,27 @@ public class AnonymizerRecordProcessor {
 	 * {@code HPROF_GC_ROOT_STICKY_CLASS}, {@code HPROF_GC_ROOT_THREAD_BLOCK}, {@code HPROF_GC_ROOT_MONITOR_USED}, or
 	 * {@code HPROF_GC_ROOT_THREAD_OBJ}), none of which reference any UTF-8 string ID.
 	 *
-	 * @param scanStream The stream to read the sub-record body from.
 	 * @param recordType The concrete type of the GC root sub-record, used to determine its exact layout.
-	 * @throws IOException If an error occurs while reading from the scan stream.
+	 * @throws IOException If an error occurs while reading from the input stream.
 	 */
-	private void prescanSimpleGcRoot(final HprofInputStream scanStream, final RecordType recordType) throws IOException {
+	private void prescanSimpleGcRoot(final RecordType recordType) throws IOException {
 
 		if (recordType == SubLevelRecordType.HPROF_GC_ROOT_JNI_GLOBAL) {
-			scanStream.skipIdentifier();
-			scanStream.skipIdentifier();
+			inStream.skipIdentifier();
+			inStream.skipIdentifier();
 		} else if (recordType == SubLevelRecordType.HPROF_GC_ROOT_JNI_LOCAL
 				|| recordType == SubLevelRecordType.HPROF_GC_ROOT_JAVA_FRAME
 				|| recordType == SubLevelRecordType.HPROF_GC_ROOT_THREAD_OBJ) {
-			scanStream.skipIdentifier();
-			scanStream.skipInt();
-			scanStream.skipInt();
+			inStream.skipIdentifier();
+			inStream.skipInt();
+			inStream.skipInt();
 		} else if (recordType == SubLevelRecordType.HPROF_GC_ROOT_NATIVE_STACK
 				|| recordType == SubLevelRecordType.HPROF_GC_ROOT_THREAD_BLOCK) {
-			scanStream.skipIdentifier();
-			scanStream.skipInt();
+			inStream.skipIdentifier();
+			inStream.skipInt();
 		} else {
 			// HPROF_GC_ROOT_UNKNOWN, HPROF_GC_ROOT_STICKY_CLASS, HPROF_GC_ROOT_MONITOR_USED
-			scanStream.skipIdentifier();
+			inStream.skipIdentifier();
 		}
 	}
 
@@ -669,7 +657,7 @@ public class AnonymizerRecordProcessor {
 		
 		classInfoMap.computeIfAbsent(classObjectId, e -> new ClassMetaInfo(classObjectId, superClassObjectId, instanceFieldTypes));
 		
-		logger.trace("     > %d instance field(s) [ {}]", numberOfInstanceFields,
+		logger.trace("     > %d instance field(s) [ %s]", numberOfInstanceFields,
 				toDataTypeSizesString(instanceFieldTypes));
 	}
 	
@@ -793,7 +781,7 @@ public class AnonymizerRecordProcessor {
 		final DataType dataType = DataType.getTypeFor(type);
 
         return switch (dataType) {
-            case OBJECT -> inStream.getIdentifierSize();
+            case OBJECT, ARRAY -> inStream.getIdentifierSize();
             case BOOLEAN, BYTE -> 1;
             case CHAR, SHORT -> 2;
             case FLOAT, INTEGER -> 4;

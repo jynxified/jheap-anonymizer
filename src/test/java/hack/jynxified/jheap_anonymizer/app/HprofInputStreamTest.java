@@ -7,16 +7,23 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.EOFException;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 @ExtendWith(MockitoExtension.class)
@@ -593,6 +600,154 @@ class HprofInputStreamTest {
             assertThatThrownBy(stream::close)
                     .isInstanceOf(IOException.class)
                     .hasMessage("disk failure");
+        }
+    }
+
+    @Nested
+    class ClearTests {
+
+        private static final int HEADER_SIZE = "JAVA PROFILE 1.0.2".length() + 1 + 4 + 8;
+
+        private HprofTestDumpBuilder dumpWithSubRecords() {
+            return new HprofTestDumpBuilder()
+                    .utf8(1L, "first")
+                    .heapDumpSegment(
+                            HprofTestDumpBuilder.gcRootUnknown(10L),
+                            HprofTestDumpBuilder.intArrayDump(20L, 1, 2, 3))
+                    .heapDumpEnd();
+        }
+
+        /** Reads all records of a dump created by {@link #dumpWithSubRecords()}, skipping each record body. */
+        private List<RecordType> readAllRecordTypes(final HprofInputStream stream) throws IOException {
+            final List<RecordType> recordTypes = new ArrayList<>();
+            HprofRecord record;
+            while ((record = stream.nextRecord()) != null) {
+                recordTypes.add(record.getRecordType());
+                if (record.isType(SubLevelRecordType.HPROF_GC_ROOT_UNKNOWN)) {
+                    stream.skipIdentifier();
+                } else if (record.isType(SubLevelRecordType.HPROF_GC_PRIM_ARRAY_DUMP)) {
+                    stream.skip(stream.getIdentifierSize() + 4 + 4 + 1 + 3 * 4);
+                } else if (!record.isType(TopLevelRecordType.HPROF_HEAP_DUMP_SEGMENT)) { // Sub-records follow directly.
+                    stream.skip(record.getBodySize());
+                }
+            }
+            return recordTypes;
+        }
+
+        @Test
+        void shouldReadWholeDumpAgainWithIdenticalResultAfterClear() throws Exception {
+            final HprofTestDumpBuilder dump = dumpWithSubRecords();
+
+            try (HprofInputStream stream = dump.toInputStream()) {
+                final List<RecordType> firstPass = readAllRecordTypes(stream);
+                assertThat(stream.getBytesReadInTotal()).isEqualTo(dump.build().length);
+
+                stream.clear();
+
+                assertThat(stream.getBytesReadInTotal()).isEqualTo(HEADER_SIZE);
+                assertThat(stream.getFileId()).isEqualTo("JAVA PROFILE 1.0.2");
+                assertThat(stream.getIdentifierSize()).isEqualTo(HprofTestDumpBuilder.IDENTIFIER_SIZE);
+
+                final List<RecordType> secondPass = readAllRecordTypes(stream);
+                assertThat(secondPass).isEqualTo(firstPass).containsExactly(
+                        TopLevelRecordType.HPROF_UTF8,
+                        TopLevelRecordType.HPROF_HEAP_DUMP_SEGMENT,
+                        SubLevelRecordType.HPROF_GC_ROOT_UNKNOWN,
+                        SubLevelRecordType.HPROF_GC_PRIM_ARRAY_DUMP,
+                        TopLevelRecordType.HPROF_HEAP_DUMP_END);
+                assertThat(stream.getBytesReadInTotal()).isEqualTo(dump.build().length);
+            }
+        }
+
+        @Test
+        void shouldResetSubRecordStateWhenClearedWithinHeapDumpSegment() throws Exception {
+            try (HprofInputStream stream = dumpWithSubRecords().toInputStream()) {
+                assertThat(stream.nextRecord().getRecordType()).isEqualTo(TopLevelRecordType.HPROF_UTF8);
+                stream.skip(4 + "first".length());
+                assertThat(stream.nextRecord().getRecordType()).isEqualTo(TopLevelRecordType.HPROF_HEAP_DUMP_SEGMENT);
+                assertThat(stream.nextRecord().getRecordType()).isEqualTo(SubLevelRecordType.HPROF_GC_ROOT_UNKNOWN);
+
+                stream.clear();
+
+                // Tag 0x01 must be read as top-level HPROF_UTF8 again, not as sub-level HPROF_GC_ROOT_JNI_GLOBAL.
+                final HprofRecord record = stream.nextRecord();
+                assertThat(record.getRecordType()).isEqualTo(TopLevelRecordType.HPROF_UTF8);
+                assertThat(record.getBodySize()).isEqualTo(4 + "first".length());
+            }
+        }
+
+        @Test
+        void shouldResetFileBasedStreamAndDiscardBufferedData(@TempDir final Path tempDir) throws Exception {
+            final HprofTestDumpBuilder dump = dumpWithSubRecords();
+            final Path file = tempDir.resolve("dump.hprof");
+            Files.write(file, dump.build());
+
+            // A buffer smaller than the file forces several refills, and stale buffer content must be discarded on clear.
+            try (HprofInputStream stream = new HprofInputStream(new FileInputStream(file.toFile()), 16)) {
+                final List<RecordType> firstPass = readAllRecordTypes(stream);
+
+                stream.clear();
+
+                assertThat(stream.getBytesReadInTotal()).isEqualTo(HEADER_SIZE);
+                assertThat(readAllRecordTypes(stream)).isEqualTo(firstPass);
+                assertThat(stream.getBytesReadInTotal()).isEqualTo(dump.build().length);
+            }
+        }
+
+        @Test
+        void shouldResetFileBasedStreamWhenClearedInTheMiddle(@TempDir final Path tempDir) throws Exception {
+            final HprofTestDumpBuilder dump = dumpWithSubRecords();
+            final Path file = tempDir.resolve("dump.hprof");
+            Files.write(file, dump.build());
+
+            try (HprofInputStream stream = new HprofInputStream(new FileInputStream(file.toFile()), 1024)) {
+                // The whole file is in the buffer already, while only the first record header has been consumed.
+                assertThat(stream.nextRecord().getRecordType()).isEqualTo(TopLevelRecordType.HPROF_UTF8);
+
+                stream.clear();
+
+                assertThat(readAllRecordTypes(stream)).hasSize(5).startsWith(TopLevelRecordType.HPROF_UTF8);
+                assertThat(stream.getBytesReadInTotal()).isEqualTo(dump.build().length);
+            }
+        }
+
+        @Test
+        void shouldBeRepeatable() throws Exception {
+            try (HprofInputStream stream = dumpWithSubRecords().toInputStream()) {
+                final List<RecordType> firstPass = readAllRecordTypes(stream);
+
+                for (int i = 0; i < 3; i++) {
+                    stream.clear();
+                    assertThat(readAllRecordTypes(stream)).isEqualTo(firstPass);
+                }
+            }
+        }
+
+        @Test
+        void shouldThrowExceptionForStreamThatCannotBeReset() throws Exception {
+            final InputStream nonResettableStream =
+                    new BufferedInputStream(new ByteArrayInputStream(dumpWithSubRecords().build()));
+
+            try (HprofInputStream stream = new HprofInputStream(nonResettableStream, 1024)) {
+                assertThatThrownBy(stream::clear)
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining("cannot be reset");
+            }
+        }
+
+        @Test
+        void shouldThrowExceptionWhenFileHeaderChangedSinceOpening(@TempDir final Path tempDir) throws Exception {
+            final Path file = tempDir.resolve("dump.hprof");
+            Files.write(file, dumpWithSubRecords().build());
+
+            try (HprofInputStream stream = new HprofInputStream(new FileInputStream(file.toFile()), 1024)) {
+                // Rewrite the file in place with a different identifier size.
+                Files.write(file, concat(validHeader("JAVA PROFILE 1.0.2", 8), new byte[16]));
+
+                assertThatThrownBy(stream::clear)
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining("header has changed");
+            }
         }
     }
 }

@@ -4,10 +4,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.contains;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.io.IOException;
@@ -550,7 +554,8 @@ class AnonymizerRecordProcessorTest {
                 "10, 4",  // INTEGER
                 "7, 8",   // DOUBLE
                 "11, 8",  // LONG
-                "2, 8"    // OBJECT
+                "2, 8",   // OBJECT
+                "1, 8"    // ARRAY
         })
         void shouldReturnCorrectDataTypeSizes(byte dataType, int expectedSize) throws IOException {
             when(inStreamMock.getIdentifierSize()).thenReturn(8);
@@ -615,6 +620,298 @@ class AnonymizerRecordProcessorTest {
 
             assertThat(typeSizesStr).isEqualTo("1 8 4 ");
             assertThat(byteValuesStr).isEqualTo("10 20 30 ");
+        }
+    }
+
+    /**
+     * Tests for {@link AnonymizerRecordProcessor#prescanDumpRecord(HprofRecord)}. The processor reads from a real
+     * {@link HprofInputStream} over an in-memory dump, so that the exact byte layout of each record is verified: any
+     * record that is skipped with a wrong length desynchronizes the stream and makes subsequent records unreadable.
+     */
+    @Nested
+    class PrescanIdentifierKindsTests {
+
+        private static final long CLASS_NAME_ID = 1L;
+        private static final long METHOD_NAME_ID = 2L;
+        private static final long SIGNATURE_ID = 3L;
+        private static final long SOURCE_FILE_ID = 4L;
+        private static final long STATIC_FIELD_NAME_ID = 5L;
+        private static final long INSTANCE_FIELD_NAME_ID_1 = 6L;
+        private static final long INSTANCE_FIELD_NAME_ID_2 = 7L;
+        private static final long UNREFERENCED_NAME_ID = 8L;
+
+        /**
+         * Creates a processor on the given stream and pre-scans all of its records, the same way
+         * {@code JHeapAnonymizerApplication.processHeapDumps()} does.
+         */
+        private AnonymizerRecordProcessor prescanAll(final HprofInputStream stream) throws IOException {
+            final AnonymizerRecordProcessor processor = new AnonymizerRecordProcessor(stream, outStreamMock);
+            HprofRecord record;
+            while ((record = stream.nextRecord()) != null) {
+                processor.prescanDumpRecord(record);
+            }
+            return processor;
+        }
+
+        @Test
+        void shouldClassifyClassMethodAndVariableNamesAndLeaveOthersUnclassified() throws Exception {
+            final long classId = 100L;
+
+            final HprofTestDumpBuilder dump = new HprofTestDumpBuilder()
+                    .utf8(CLASS_NAME_ID, "com/example/Secret")
+                    .utf8(METHOD_NAME_ID, "doWork")
+                    .utf8(SIGNATURE_ID, "()V")
+                    .utf8(SOURCE_FILE_ID, "Secret.java")
+                    .utf8(STATIC_FIELD_NAME_ID, "SECRET_CONSTANT")
+                    .utf8(INSTANCE_FIELD_NAME_ID_1, "password")
+                    .utf8(INSTANCE_FIELD_NAME_ID_2, "pin")
+                    .utf8(UNREFERENCED_NAME_ID, "some string value")
+                    .loadClass(1, classId, CLASS_NAME_ID)
+                    .frame(10L, METHOD_NAME_ID, SIGNATURE_ID, SOURCE_FILE_ID)
+                    .heapDumpSegment(
+                            HprofTestDumpBuilder.classDump(classId, 0L,
+                                    new long[] { STATIC_FIELD_NAME_ID },
+                                    new long[] { INSTANCE_FIELD_NAME_ID_1, INSTANCE_FIELD_NAME_ID_2 }))
+                    .heapDumpEnd();
+
+            final AnonymizerRecordProcessor processor;
+
+            try (HprofInputStream scanStream = dump.toInputStream()) {
+                processor = prescanAll(scanStream);
+            }
+
+            assertThat(processor.identifierKinds)
+                    .containsEntry(CLASS_NAME_ID, AnonymizerRecordProcessor.IdentifierKind.CLASS_NAME)
+                    .containsEntry(METHOD_NAME_ID, AnonymizerRecordProcessor.IdentifierKind.METHOD_NAME)
+                    .containsEntry(STATIC_FIELD_NAME_ID, AnonymizerRecordProcessor.IdentifierKind.VARIABLE_NAME)
+                    .containsEntry(INSTANCE_FIELD_NAME_ID_1, AnonymizerRecordProcessor.IdentifierKind.VARIABLE_NAME)
+                    .containsEntry(INSTANCE_FIELD_NAME_ID_2, AnonymizerRecordProcessor.IdentifierKind.VARIABLE_NAME)
+                    .doesNotContainKeys(SIGNATURE_ID, SOURCE_FILE_ID, UNREFERENCED_NAME_ID)
+                    .hasSize(5);
+        }
+
+        @Test
+        void shouldSkipAllOtherSubRecordsWithCorrectLengthAndConsumeWholeDump() throws Exception {
+            final long classId = 100L;
+
+            // The class dump comes last within the segment: it can only be classified if every preceding
+            // sub-record has been skipped with exactly the right number of bytes.
+            final HprofTestDumpBuilder dump = new HprofTestDumpBuilder()
+                    .utf8(INSTANCE_FIELD_NAME_ID_1, "password")
+                    .heapDumpSegment(
+                            HprofTestDumpBuilder.gcRootUnknown(1L),
+                            HprofTestDumpBuilder.gcRootJniGlobal(2L, 3L),
+                            HprofTestDumpBuilder.gcRootThreadObject(4L),
+                            HprofTestDumpBuilder.gcRootNativeStack(5L),
+                            HprofTestDumpBuilder.instanceDump(200L, classId, 11, 22, 33),
+                            HprofTestDumpBuilder.objectArrayDump(300L, 301L, 200L, 201L, 202L),
+                            HprofTestDumpBuilder.intArrayDump(400L, 1, 2, 3, 4, 5),
+                            HprofTestDumpBuilder.classDump(classId, 0L, new long[0], new long[] { INSTANCE_FIELD_NAME_ID_1 }))
+                    .heapDumpEnd();
+
+            final AnonymizerRecordProcessor processor;
+
+            try (HprofInputStream scanStream = dump.toInputStream()) {
+                processor = prescanAll(scanStream);
+
+                assertThat(scanStream.getBytesReadInTotal()).isEqualTo(dump.build().length);
+                assertThat(scanStream.nextRecord()).isNull();
+            }
+
+            assertThat(processor.identifierKinds)
+                    .containsExactly(Map.entry(INSTANCE_FIELD_NAME_ID_1, AnonymizerRecordProcessor.IdentifierKind.VARIABLE_NAME));
+        }
+
+        @Test
+        void shouldNotWriteAnythingToOutputStream() throws Exception {
+            final HprofTestDumpBuilder dump = new HprofTestDumpBuilder()
+                    .utf8(CLASS_NAME_ID, "com/example/Secret")
+                    .loadClass(1, 100L, CLASS_NAME_ID)
+                    .frame(10L, METHOD_NAME_ID, SIGNATURE_ID, SOURCE_FILE_ID)
+                    .heapDumpSegment(
+                            HprofTestDumpBuilder.classDump(100L, 0L, 1, new long[] { STATIC_FIELD_NAME_ID },
+                                    new long[] { INSTANCE_FIELD_NAME_ID_1 }),
+                            HprofTestDumpBuilder.instanceDump(200L, 100L, 42),
+                            HprofTestDumpBuilder.intArrayDump(300L, 1, 2, 3))
+                    .heapDumpEnd();
+
+            try (HprofInputStream scanStream = dump.toInputStream()) {
+                prescanAll(scanStream);
+            }
+
+            verifyNoInteractions(outStreamMock);
+        }
+
+        @Test
+        void shouldLeaveIdentifierKindsEmptyForDumpWithoutRecords() throws Exception {
+            final AnonymizerRecordProcessor processor;
+
+            try (HprofInputStream scanStream = new HprofTestDumpBuilder().toInputStream()) {
+                processor = prescanAll(scanStream);
+            }
+
+            assertThat(processor.identifierKinds).isEmpty();
+        }
+
+        @Test
+        void shouldClassifyAllInstanceFieldsWhenCountExceedsSignedShortRange() throws Exception {
+            // u2 field count of 40,000 is negative when read as a signed short (-25,536).
+            final int numberOfInstanceFields = 40_000;
+            final long firstNameId = 1_000L;
+
+            final long[] instanceFieldNameIds = new long[numberOfInstanceFields];
+            for (int i = 0; i < numberOfInstanceFields; i++) {
+                instanceFieldNameIds[i] = firstNameId + i;
+            }
+
+            final HprofTestDumpBuilder dump = new HprofTestDumpBuilder()
+                    .heapDumpSegment(HprofTestDumpBuilder.classDump(100L, 0L, new long[0], instanceFieldNameIds))
+                    .heapDumpEnd();
+
+            final AnonymizerRecordProcessor processor;
+
+            try (HprofInputStream scanStream = dump.toInputStream()) {
+                processor = prescanAll(scanStream);
+
+                assertThat(scanStream.getBytesReadInTotal()).isEqualTo(dump.build().length);
+            }
+
+            assertThat(processor.identifierKinds)
+                    .hasSize(numberOfInstanceFields)
+                    .containsEntry(firstNameId, AnonymizerRecordProcessor.IdentifierKind.VARIABLE_NAME)
+                    .containsEntry(firstNameId + numberOfInstanceFields - 1, AnonymizerRecordProcessor.IdentifierKind.VARIABLE_NAME);
+        }
+
+        @Test
+        void shouldClassifyAllStaticFieldsWhenCountExceedsSignedShortRange() throws Exception {
+            // u2 field count of 40,000 is negative when read as a signed short (-25,536).
+            final int numberOfStaticFields = 40_000;
+            final long firstNameId = 1_000L;
+
+            final long[] staticFieldNameIds = new long[numberOfStaticFields];
+            for (int i = 0; i < numberOfStaticFields; i++) {
+                staticFieldNameIds[i] = firstNameId + i;
+            }
+
+            final HprofTestDumpBuilder dump = new HprofTestDumpBuilder()
+                    .heapDumpSegment(HprofTestDumpBuilder.classDump(100L, 0L, staticFieldNameIds, new long[0]))
+                    .heapDumpEnd();
+
+            final AnonymizerRecordProcessor processor;
+
+            try (HprofInputStream scanStream = dump.toInputStream()) {
+                processor = prescanAll(scanStream);
+
+                assertThat(scanStream.getBytesReadInTotal()).isEqualTo(dump.build().length);
+            }
+
+            assertThat(processor.identifierKinds)
+                    .hasSize(numberOfStaticFields)
+                    .containsEntry(firstNameId, AnonymizerRecordProcessor.IdentifierKind.VARIABLE_NAME)
+                    .containsEntry(firstNameId + numberOfStaticFields - 1, AnonymizerRecordProcessor.IdentifierKind.VARIABLE_NAME);
+        }
+
+        @Test
+        void shouldSkipAllConstantPoolEntriesWhenCountExceedsSignedShortRange() throws Exception {
+            // u2 constant pool size of 40,000 is negative when read as a signed short (-25,536). The constant pool
+            // does not contain any names, so correct skipping is verified via the static and instance field that
+            // follow it: they can only be classified if all constant pool entries have been consumed.
+            final int constantPoolSize = 40_000;
+
+            final HprofTestDumpBuilder dump = new HprofTestDumpBuilder()
+                    .heapDumpSegment(HprofTestDumpBuilder.classDump(100L, 0L, constantPoolSize,
+                            new long[] { STATIC_FIELD_NAME_ID }, new long[] { INSTANCE_FIELD_NAME_ID_1 }))
+                    .heapDumpEnd();
+
+            final AnonymizerRecordProcessor processor;
+
+            try (HprofInputStream scanStream = dump.toInputStream()) {
+                processor = prescanAll(scanStream);
+
+                assertThat(scanStream.getBytesReadInTotal()).isEqualTo(dump.build().length);
+            }
+
+            assertThat(processor.identifierKinds).containsOnly(
+                    Map.entry(STATIC_FIELD_NAME_ID, AnonymizerRecordProcessor.IdentifierKind.VARIABLE_NAME),
+                    Map.entry(INSTANCE_FIELD_NAME_ID_1, AnonymizerRecordProcessor.IdentifierKind.VARIABLE_NAME));
+        }
+    }
+
+    /**
+     * HPROF stores the number of constant pool entries, static fields and instance fields as unsigned 2-byte values
+     * (u2, 0-65535). Values above 32,767 are negative when read via {@link HprofInputStream#readShort()} and must be
+     * converted with {@link Short#toUnsignedInt(short)} for loop bounds, array sizes and logging, while the raw value is
+     * written back unchanged.
+     */
+    @Nested
+    class UnsignedFieldCountTests {
+
+        private static final int COUNT_ABOVE_SIGNED_SHORT_RANGE = 40_000;
+        private static final short RAW_COUNT = (short) COUNT_ABOVE_SIGNED_SHORT_RANGE; // -25,536
+
+        @Test
+        void shouldProcessAllConstantPoolEntriesWhenCountExceedsSignedShortRange() throws IOException {
+            // First readShort() call returns the count, all following calls return the constant pool index.
+            when(inStreamMock.readShort()).thenReturn(RAW_COUNT, (short) 0);
+            when(inStreamMock.readByte()).thenReturn((byte) DataType.INTEGER.getTypeId());
+            when(inStreamMock.read(4)).thenReturn(new byte[4]);
+
+            final AnonymizerRecordProcessor processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock);
+            processor.processClassDumpConstantPool();
+
+            verify(outStreamMock).writeShort(RAW_COUNT);
+            verify(inStreamMock, times(COUNT_ABOVE_SIGNED_SHORT_RANGE)).readByte();
+            verify(inStreamMock, times(COUNT_ABOVE_SIGNED_SHORT_RANGE)).read(4);
+            verify(loggerMock).debug(contains("constant pool value(s)"),
+                    eq(COUNT_ABOVE_SIGNED_SHORT_RANGE), eq(0), eq(4 * COUNT_ABOVE_SIGNED_SHORT_RANGE));
+        }
+
+        @Test
+        void shouldProcessAllStaticFieldsWhenCountExceedsSignedShortRange() throws IOException {
+            when(inStreamMock.readShort()).thenReturn(RAW_COUNT);
+            when(inStreamMock.readByte()).thenReturn((byte) DataType.INTEGER.getTypeId());
+            when(inStreamMock.read(4)).thenReturn(new byte[4]);
+
+            final AnonymizerRecordProcessor processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock);
+            processor.processClassDumpStaticFields();
+
+            verify(outStreamMock).writeShort(RAW_COUNT);
+            verify(inStreamMock, times(COUNT_ABOVE_SIGNED_SHORT_RANGE)).readIdentifier();
+            verify(inStreamMock, times(COUNT_ABOVE_SIGNED_SHORT_RANGE)).readByte();
+            verify(loggerMock).debug(contains("static field value(s)"),
+                    eq(COUNT_ABOVE_SIGNED_SHORT_RANGE), eq(0), eq(4 * COUNT_ABOVE_SIGNED_SHORT_RANGE));
+        }
+
+        @Test
+        void shouldProcessAllInstanceFieldsWhenCountExceedsSignedShortRange() throws IOException {
+            final long classId = 100L;
+
+            when(inStreamMock.readShort()).thenReturn(RAW_COUNT);
+            when(inStreamMock.readByte()).thenReturn((byte) DataType.INTEGER.getTypeId());
+
+            final AnonymizerRecordProcessor processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock);
+            processor.processClassDumpInstanceVariables(classId, 0L);
+
+            verify(outStreamMock).writeShort(RAW_COUNT);
+            verify(inStreamMock, times(COUNT_ABOVE_SIGNED_SHORT_RANGE)).readIdentifier();
+            assertThat(processor.determineInstanceFieldTypes(classId))
+                    .hasSize(COUNT_ABOVE_SIGNED_SHORT_RANGE)
+                    .containsOnly((byte) DataType.INTEGER.getTypeId());
+            verify(loggerMock).trace(contains("instance field(s)"), eq(COUNT_ABOVE_SIGNED_SHORT_RANGE), any());
+        }
+
+        @Test
+        void shouldHandleMaximumUnsignedCountOf65535() throws IOException {
+            final short rawMaxCount = (short) 0xFFFF; // -1 as signed short
+
+            when(inStreamMock.readShort()).thenReturn(rawMaxCount);
+            when(inStreamMock.readByte()).thenReturn((byte) DataType.BOOLEAN.getTypeId());
+
+            final AnonymizerRecordProcessor processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock);
+            processor.processClassDumpInstanceVariables(100L, 0L);
+
+            verify(outStreamMock).writeShort(rawMaxCount);
+            assertThat(processor.determineInstanceFieldTypes(100L)).hasSize(65_535);
         }
     }
 }
