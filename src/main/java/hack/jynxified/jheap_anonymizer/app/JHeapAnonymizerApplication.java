@@ -28,7 +28,8 @@ import picocli.CommandLine.Option;
  * <ul>
  * <li><code><strong>STANDARD</strong></code>: Anonymizes live data.</li>
  * <li><code><strong>EXTENDED</strong></code>: Anonymizes live data, constants and static variable values.</li>
- * <li><code><strong>MAXIMUM</strong></code>: Anonymizes live data, constants, static variable values, and all internal names and values.</li>
+ * <li><code><strong>MAXIMUM</strong></code>: Anonymizes live data, constants, static variable values, and all internal names and values,
+ * except JDK class names and the structure of array class names.</li>
  * </ul>
  * </p>
  * <p>
@@ -100,7 +101,7 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 			logger.info("----------------------------------------------------------------------------------");
 			logger.info("                                Version 1.0.0");
 			logger.info("----------------------------------------------------------------------------------");
-			logger.info("       jynxified@proton.me | github.com/jynxified | jynxified.wordpress.com");
+			logger.info("      jynxified@proton.me | github.com/jynxified | jynxified.wordpress.com");
 			logger.info("----------------------------------------------------------------------------------");
 			logger.info();
 	    	
@@ -134,7 +135,7 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 		logger.info("\t\t\t\t   STANDARD: Anonymizes live data.");
 		logger.info("\t\t\t\t   EXTENDED: Anonymizes live data, constants and static variable values.");
 		logger.info("\t\t\t\t   MAXIMUM : Anonymizes live data, constants, static variable values,");
-		logger.info("\t\t\t\t             and all class, method, and variable names.");
+		logger.info("\t\t\t\t             and all class, method, and variable names (except JDK classes).");
 		logger.info();
 		logger.info("\t\t\t\tIf this option is omitted, STANDARD is used by default.");
 		logger.info();

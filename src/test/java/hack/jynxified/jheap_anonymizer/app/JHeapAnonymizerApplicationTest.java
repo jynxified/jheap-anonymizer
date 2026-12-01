@@ -262,6 +262,40 @@ class JHeapAnonymizerApplicationTest {
                     .doesNotContain(CLASS_NAME, METHOD_NAME, FIELD_NAME);
         }
 
+        @Test
+        void shouldKeepJdkClassNamesAndArrayStructureAtMaximumLevel() throws Exception {
+            // Names that Memory Analyzer (MAT) needs to build an identical object model.
+            final byte[] dump = new HprofTestDumpBuilder()
+                    .utf8(1L, "java/lang/Object")
+                    .utf8(2L, "java/lang/Class")
+                    .utf8(3L, "java/lang/ClassLoader")
+                    .utf8(4L, "[I")
+                    .utf8(5L, "[Ljava/lang/Object;")
+                    .utf8(6L, CLASS_NAME)
+                    .utf8(7L, "[L" + CLASS_NAME + ";")
+                    .loadClass(1, 101L, 1L)
+                    .loadClass(2, 102L, 2L)
+                    .loadClass(3, 103L, 3L)
+                    .loadClass(4, 104L, 4L)
+                    .loadClass(5, 105L, 5L)
+                    .loadClass(6, 106L, 6L)
+                    .loadClass(7, 107L, 7L)
+                    .build();
+            Files.write(inputFile, dump);
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
+
+            final int exitCode = app.call();
+
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+
+            final String output = new String(readSingleOutputFile(), StandardCharsets.ISO_8859_1);
+            assertThat(output)
+                    .contains("java/lang/Object", "java/lang/Class", "java/lang/ClassLoader", "[I", "[Ljava/lang/Object;")
+                    .contains("[Lclass_" + sha256Hex(CLASS_NAME) + ";")
+                    .doesNotContain(CLASS_NAME);
+        }
+
         @ParameterizedTest
         @EnumSource(value = AnonymizationLevel.class, names = { "STANDARD", "EXTENDED" })
         void shouldNotPrescanAndKeepNamesBelowMaximumLevel(final AnonymizationLevel level) throws Exception {

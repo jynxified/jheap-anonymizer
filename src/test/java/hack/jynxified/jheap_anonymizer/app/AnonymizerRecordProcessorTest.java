@@ -16,6 +16,9 @@ import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.Map;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -24,6 +27,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.invocation.InvocationOnMock;
@@ -912,6 +917,198 @@ class AnonymizerRecordProcessorTest {
 
             verify(outStreamMock).writeShort(rawMaxCount);
             assertThat(processor.determineInstanceFieldTypes(100L)).hasSize(65_535);
+        }
+    }
+
+    /**
+     * Heap dump analyzers such as Memory Analyzer (MAT) identify array classes by a leading '[' in the class name, look
+     * up primitive array classes by name, and require {@code java.lang.Class} and {@code java.lang.ClassLoader}. If these
+     * names are hashed, MAT substitutes synthetic classes, which changes shallow sizes, retained sizes and the dominator
+     * tree. Therefore, JDK class names and the structure of array class names must be preserved at MAXIMUM level.
+     */
+    @Nested
+    class ClassNameAnonymizationTests {
+
+        private AnonymizerRecordProcessor processor;
+
+        @BeforeEach
+        void setUpMaximumLevel() throws IOException {
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
+            processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock);
+        }
+
+        private String anonymize(final String className) {
+            return new String(processor.anonymizeClassName(className.getBytes(StandardCharsets.UTF_8)), StandardCharsets.UTF_8);
+        }
+
+        private static String sha256Hex(final String text) throws Exception {
+            return HexFormat.of().formatHex(
+                    MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "java/lang/Object",
+                "java/lang/Class",
+                "java/lang/ClassLoader",
+                "java/lang/String",
+                "java/lang/ref/WeakReference",
+                "java/util/HashMap$Node",
+                "java/lang/invoke/LambdaForm$MH+0x0000000801001000",
+                "javax/crypto/Cipher",
+                "jdk/internal/misc/Unsafe",
+                "sun/nio/ch/FileChannelImpl",
+                "com/sun/crypto/provider/AESCrypt"
+        })
+        void shouldKeepJdkClassNames(final String className) {
+            assertThat(anonymize(className)).isEqualTo(className);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {
+                "com/example/Secret",
+                "com/example/Secret$Inner",
+                "javax/servlet/http/HttpServlet", // Third-party package sharing the "javax" prefix
+                "javafoo/Bar",                    // Prefix lookalike
+                "java/Bar",                       // Package "java" itself is not a JDK package
+                "Secret"                          // Unnamed package
+        })
+        void shouldHashNonJdkClassNames(final String className) throws Exception {
+            assertThat(anonymize(className)).isEqualTo("class_" + sha256Hex(className));
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "[Z", "[C", "[F", "[D", "[B", "[S", "[I", "[J", "[[I", "[[[B" })
+        void shouldKeepPrimitiveArrayClassNames(final String className) {
+            assertThat(anonymize(className)).isEqualTo(className);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "[Ljava/lang/Object;", "[Ljava/lang/String;", "[[Ljava/util/HashMap$Node;" })
+        void shouldKeepJdkObjectArrayClassNames(final String className) {
+            assertThat(anonymize(className)).isEqualTo(className);
+        }
+
+        @ParameterizedTest
+        @CsvSource({
+                "'[Lcom/example/Secret;',   '[L',   com/example/Secret",
+                "'[[[Lcom/example/Secret;', '[[[L', com/example/Secret",
+                "'[LSecret;',               '[L',   Secret"
+        })
+        void shouldHashOnlyElementClassNameOfObjectArray(final String className, final String expectedStart,
+                final String elementClassName) throws Exception {
+            assertThat(anonymize(className))
+                    .isEqualTo(expectedStart + "class_" + sha256Hex(elementClassName) + ";")
+                    // Must match the anonymized name of the element class itself, so the array remains linked to it.
+                    .isEqualTo(expectedStart + anonymize(elementClassName) + ";");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "[", "[X", "[L;", "[Lcom/example/Secret", "[IJ" })
+        void shouldHashMalformedArrayClassNamesAsAWhole(final String className) throws Exception {
+            assertThat(anonymize(className)).isEqualTo("class_" + sha256Hex(className));
+        }
+
+        @Test
+        void shouldWriteJdkClassNameUnchangedWithCorrectRecordSize() throws IOException {
+            final String className = "java/lang/Class";
+            when(inStreamMock.getIdentifierSize()).thenReturn(8);
+            when(inStreamMock.readIdentifier()).thenReturn(42L);
+            when(recordMock.getRecordType()).thenReturn(TopLevelRecordType.HPROF_UTF8);
+            when(recordMock.getBodySize()).thenReturn(8 + className.length());
+            when(inStreamMock.read(className.length())).thenReturn(className.getBytes(StandardCharsets.UTF_8));
+
+            processor.identifierKinds.put(42L, AnonymizerRecordProcessor.IdentifierKind.CLASS_NAME);
+            processor.processUtf8Names(recordMock);
+
+            final ArgumentCaptor<HprofRecord> recordCaptor = ArgumentCaptor.forClass(HprofRecord.class);
+            verify(outStreamMock).writeRecord(recordCaptor.capture());
+            assertThat(recordCaptor.getValue().getBodySize()).isEqualTo(8 + className.length());
+
+            final ArgumentCaptor<byte[]> contentCaptor = ArgumentCaptor.forClass(byte[].class);
+            verify(outStreamMock).write(contentCaptor.capture());
+            assertThat(new String(contentCaptor.getValue(), StandardCharsets.UTF_8)).isEqualTo(className);
+        }
+
+        @ParameterizedTest
+        @EnumSource(value = AnonymizerRecordProcessor.IdentifierKind.class, names = { "UNKNOWN", "METHOD_NAME", "VARIABLE_NAME" })
+        void shouldHashJdkLikeContentWhenNotClassifiedAsClassName(final AnonymizerRecordProcessor.IdentifierKind kind)
+                throws Exception {
+            final String content = "java/lang/Class";
+            when(inStreamMock.getIdentifierSize()).thenReturn(8);
+            when(inStreamMock.readIdentifier()).thenReturn(42L);
+            when(recordMock.getRecordType()).thenReturn(TopLevelRecordType.HPROF_UTF8);
+            when(recordMock.getBodySize()).thenReturn(8 + content.length());
+            when(inStreamMock.read(content.length())).thenReturn(content.getBytes(StandardCharsets.UTF_8));
+
+            processor.identifierKinds.put(42L, kind);
+            processor.processUtf8Names(recordMock);
+
+            final ArgumentCaptor<byte[]> contentCaptor = ArgumentCaptor.forClass(byte[].class);
+            verify(outStreamMock).write(contentCaptor.capture());
+            assertThat(new String(contentCaptor.getValue(), StandardCharsets.UTF_8))
+                    .isEqualTo(kind.getPrefix() + sha256Hex(content));
+        }
+
+        @Test
+        void jdkPackagesShouldContainCorePackagesInInternalForm() {
+            assertThat(AnonymizerRecordProcessor.JDK_PACKAGES)
+                    .contains("java/lang", "java/lang/ref", "java/util", "jdk/internal/misc")
+                    .doesNotContain("java.lang", "javax/servlet", "hack/jynxified/jheap_anonymizer/app");
+        }
+    }
+
+    @Nested
+    class IdentifierClassificationPrecedenceTests {
+
+        private static final long SHARED_NAME_ID = 1L;
+
+        private AnonymizerRecordProcessor prescanAll(final HprofTestDumpBuilder dump) throws Exception {
+            try (HprofInputStream stream = dump.toInputStream()) {
+                final AnonymizerRecordProcessor processor = new AnonymizerRecordProcessor(stream, outStreamMock);
+                HprofRecord record;
+                while ((record = stream.nextRecord()) != null) {
+                    processor.prescanDumpRecord(record);
+                }
+                return processor;
+            }
+        }
+
+        @Test
+        void shouldKeepClassNameWhenSameStringIsLaterUsedAsFieldName() throws Exception {
+            // The JVM stores identical strings once: class "Secret" (unnamed package) and field "Secret" share one ID.
+            final HprofTestDumpBuilder dump = new HprofTestDumpBuilder()
+                    .utf8(SHARED_NAME_ID, "Secret")
+                    .loadClass(1, 100L, SHARED_NAME_ID)
+                    .heapDumpSegment(HprofTestDumpBuilder.classDump(200L, 0L, new long[] { SHARED_NAME_ID }, new long[0]))
+                    .heapDumpEnd();
+
+            assertThat(prescanAll(dump).identifierKinds)
+                    .containsEntry(SHARED_NAME_ID, AnonymizerRecordProcessor.IdentifierKind.CLASS_NAME);
+        }
+
+        @Test
+        void shouldOverrideFieldNameWhenSameStringIsLaterUsedAsClassName() throws Exception {
+            final HprofTestDumpBuilder dump = new HprofTestDumpBuilder()
+                    .utf8(SHARED_NAME_ID, "Secret")
+                    .heapDumpSegment(HprofTestDumpBuilder.classDump(200L, 0L, new long[0], new long[] { SHARED_NAME_ID }))
+                    .heapDumpEnd()
+                    .loadClass(1, 100L, SHARED_NAME_ID);
+
+            assertThat(prescanAll(dump).identifierKinds)
+                    .containsEntry(SHARED_NAME_ID, AnonymizerRecordProcessor.IdentifierKind.CLASS_NAME);
+        }
+
+        @Test
+        void shouldLetLastUsageWinBetweenMethodAndFieldName() throws Exception {
+            final HprofTestDumpBuilder dump = new HprofTestDumpBuilder()
+                    .utf8(SHARED_NAME_ID, "secret")
+                    .frame(10L, SHARED_NAME_ID, 0L, 0L)
+                    .heapDumpSegment(HprofTestDumpBuilder.classDump(200L, 0L, new long[] { SHARED_NAME_ID }, new long[0]))
+                    .heapDumpEnd();
+
+            assertThat(prescanAll(dump).identifierKinds)
+                    .containsEntry(SHARED_NAME_ID, AnonymizerRecordProcessor.IdentifierKind.VARIABLE_NAME);
         }
     }
 }

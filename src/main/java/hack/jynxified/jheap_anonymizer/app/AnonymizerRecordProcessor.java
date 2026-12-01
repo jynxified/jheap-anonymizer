@@ -1,6 +1,7 @@
 package hack.jynxified.jheap_anonymizer.app;
 
 import java.io.IOException;
+import java.lang.module.ModuleFinder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -8,6 +9,8 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import hack.jynxified.jheap_anonymizer.cli.Logger;
 import hack.jynxified.jheap_anonymizer.cli.ParamsMixin;
@@ -20,13 +23,26 @@ import hack.jynxified.jheap_anonymizer.ioc.ObjectRegistrar;
  * 
  * <p>Anonymization is generally performed by replacing all relevant bytes with the character '{@code X}'. The only
  * exception is values in UTF-8 segments. Since some of these represent critical identifiers, they are replaced by a SHA-256
- * checksum of their value.</p>
+ * checksum of their value, except for JDK class names and the structure of array class names, which analyzers rely on.</p>
  * 
  * <p><strong>Important note:</strong> This class is NOT thread-safe.</p>
  */
 public class AnonymizerRecordProcessor {
 
 	private static final HexFormat HEX_FORMAT = HexFormat.of();
+
+	/**
+	 * All packages of the JDK in internal form (e.g. {@code java/lang}), determined from the modules of the Java runtime
+	 * this tool runs on. Classes from these packages are not anonymized, see {@link #anonymizeClassName(byte[])}.
+	 * Third-party packages that merely share a prefix with JDK packages (e.g. {@code javax/servlet}) are not included.
+	 */
+	static final Set<String> JDK_PACKAGES = ModuleFinder.ofSystem().findAll().stream()
+			.flatMap(module -> module.descriptor().packages().stream())
+			.map(packageName -> packageName.replace('.', '/'))
+			.collect(Collectors.toUnmodifiableSet());
+
+	/** Type signature characters of primitive array element types, as used in array class names like {@code [I}. */
+	private static final String PRIMITIVE_TYPE_SIGNATURES = "ZCFDBSIJ";
 
 	/**
 	 * The role a UTF-8 string ID plays elsewhere in the dump, as determined by
@@ -155,14 +171,19 @@ public class AnonymizerRecordProcessor {
 	/**
 	 * Processes the dump of UTF-8 encoded internal names and values, such as class paths.
 	 *
-	 * <p>Every value is unconditionally replaced by the SHA-256 checksum of its original content—there are no exceptions
-	 * for signatures or other "harmless-looking" content. This preserves comparability (identical values result in
-	 * identical checksums) without allowing the original value to be inferred.</p>
+	 * <p>Every value is replaced by the SHA-256 checksum of its original content. This preserves comparability
+	 * (identical values result in identical checksums) without allowing the original value to be inferred.</p>
 	 *
 	 * <p>If {@link #prescanDumpRecord(HprofRecord)} has determined that this name ID is used elsewhere in the
 	 * dump as a class name, method name, or variable (field) name, the checksum is tagged with a fixed, matching prefix
 	 * ({@code class_}, {@code method_}, {@code variable_}). This keeps the anonymized value recognizable as what it
 	 * originally represented, even though its actual content can no longer be inferred.</p>
+	 *
+	 * <p>Class names are subject to the exceptions described in {@link #anonymizeClassName(byte[])}: JDK classes and the
+	 * structure of array class names are preserved, because heap dump analyzers such as Memory Analyzer (MAT) rely on
+	 * them to build their object model. Without these exceptions, MAT replaces classes like {@code java.lang.Class} and
+	 * all primitive array classes with synthetic substitutes, which changes shallow sizes, retained sizes and the
+	 * dominator tree.</p>
 	 *
 	 * @param record The metadata of the UTF-8 dump segment.
 	 * @throws IOException If an error occurs while reading or writing the dump data.
@@ -174,12 +195,11 @@ public class AnonymizerRecordProcessor {
 		final long nameId = inStream.readIdentifier(); // name ID
 		final byte[] buffer = inStream.read(contentSize); // UTF8 characters (no trailing zero)
 
-		checksumDigester.reset();
-		final String hash = HEX_FORMAT.formatHex(checksumDigester.digest(buffer));
+		final IdentifierKind kind = identifierKinds.getOrDefault(nameId, IdentifierKind.UNKNOWN);
 
-		final String prefix = identifierKinds.getOrDefault(nameId, IdentifierKind.UNKNOWN).getPrefix();
-
-		final byte[] digestedBuffer = (prefix + hash).getBytes(StandardCharsets.UTF_8);
+		final byte[] digestedBuffer = (kind == IdentifierKind.CLASS_NAME)
+				? anonymizeClassName(buffer)
+				: prefixedChecksum(kind, buffer);
 		final int digestedContentSize = inStream.getIdentifierSize() + digestedBuffer.length;
 
 		final HprofRecord newRecord = new HprofRecord(record.getRecordType(), digestedContentSize, record.getStartPos());
@@ -187,6 +207,87 @@ public class AnonymizerRecordProcessor {
 		outStream.writeRecord(newRecord);
 		outStream.writeIdentifier(nameId);
 		outStream.write(digestedBuffer);
+	}
+
+	/**
+	 * Anonymizes a class name in internal form (e.g. {@code com/example/Foo}, {@code [I}, {@code [[Lcom/example/Foo;}).
+	 *
+	 * <ul>
+	 * <li>Classes from a package of the JDK (see {@link #JDK_PACKAGES}) are kept unchanged. They do not reveal
+	 * anything about the application, and analyzers rely on some of them, e.g. {@code java/lang/Object},
+	 * {@code java/lang/Class} and {@code java/lang/ClassLoader}.</li>
+	 * <li>Primitive array classes (e.g. {@code [I}, {@code [[B}) are kept unchanged.</li>
+	 * <li>For object array classes, only the element class name is anonymized, while the array structure
+	 * ({@code [...L...;}) is kept. The element class name is anonymized exactly like the class name itself, so that
+	 * the array is still recognized as an array of that (anonymized) class.</li>
+	 * <li>All other class names are replaced by {@code class_} plus the SHA-256 checksum.</li>
+	 * </ul>
+	 *
+	 * @param className The class name in internal form, as stored in the UTF-8 record.
+	 * @return The anonymized class name, UTF-8 encoded.
+	 */
+	protected byte[] anonymizeClassName(final byte[] className) {
+
+		int dimensions = 0;
+		while (dimensions < className.length && className[dimensions] == '[') {
+			dimensions++;
+		}
+
+		if (dimensions == 0) {
+			return isJdkClass(className) ? className : prefixedChecksum(IdentifierKind.CLASS_NAME, className);
+		}
+
+		final int elementLength = className.length - dimensions;
+
+		// Primitive array, e.g. "[I" or "[[B".
+		if (elementLength == 1 && PRIMITIVE_TYPE_SIGNATURES.indexOf(className[dimensions]) >= 0) {
+			return className;
+		}
+
+		// Object array, e.g. "[Lcom/example/Foo;" -> "[Lclass_<checksum>;".
+		if (elementLength > 2 && className[dimensions] == 'L' && className[className.length - 1] == ';') {
+
+			final byte[] elementClassName = Arrays.copyOfRange(className, dimensions + 1, className.length - 1);
+			final byte[] anonymizedElementClassName = isJdkClass(elementClassName)
+					? elementClassName
+					: prefixedChecksum(IdentifierKind.CLASS_NAME, elementClassName);
+
+			final byte[] result = new byte[dimensions + 1 + anonymizedElementClassName.length + 1];
+			Arrays.fill(result, 0, dimensions, (byte) '[');
+			result[dimensions] = 'L';
+			System.arraycopy(anonymizedElementClassName, 0, result, dimensions + 1, anonymizedElementClassName.length);
+			result[result.length - 1] = ';';
+			return result;
+		}
+
+		// Malformed array class name: anonymize it as a whole.
+		return prefixedChecksum(IdentifierKind.CLASS_NAME, className);
+	}
+
+	/**
+	 * Checks whether the given class name in internal form belongs to a package of the JDK.
+	 *
+	 * @param className The class name in internal form, e.g. {@code java/util/HashMap$Node}.
+	 * @return {@code true} if the class belongs to a JDK package; {@code false} otherwise, including for classes in the
+	 *         unnamed package.
+	 */
+	private static boolean isJdkClass(final byte[] className) {
+		final String name = new String(className, StandardCharsets.UTF_8);
+		final int lastSlash = name.lastIndexOf('/');
+		return lastSlash > 0 && JDK_PACKAGES.contains(name.substring(0, lastSlash));
+	}
+
+	/**
+	 * Returns the prefix of the given identifier kind followed by the hex-encoded SHA-256 checksum of the given value.
+	 *
+	 * @param kind The kind of identifier, which determines the prefix.
+	 * @param value The value to compute the checksum of.
+	 * @return The prefixed checksum, UTF-8 encoded.
+	 */
+	private byte[] prefixedChecksum(final IdentifierKind kind, final byte[] value) {
+		checksumDigester.reset();
+		final String hash = HEX_FORMAT.formatHex(checksumDigester.digest(value));
+		return (kind.getPrefix() + hash).getBytes(StandardCharsets.UTF_8);
 	}
 
 	/**
@@ -225,6 +326,21 @@ public class AnonymizerRecordProcessor {
 	}
 
 	/**
+	 * Records how a UTF-8 string ID is used. The JVM stores identical strings only once, so the same ID can be used for
+	 * several kinds (e.g. a class {@code Foo} in the unnamed package and a field named {@code Foo}). In that case,
+	 * {@link IdentifierKind#CLASS_NAME} takes precedence, because class names must be anonymized consistently with the
+	 * element class names of array classes (see {@link #anonymizeClassName(byte[])}); otherwise, the last usage wins.
+	 *
+	 * @param nameId The UTF-8 string ID.
+	 * @param kind The kind of usage found.
+	 */
+	private void classifyIdentifier(final long nameId, final IdentifierKind kind) {
+		if (kind == IdentifierKind.CLASS_NAME || identifierKinds.get(nameId) != IdentifierKind.CLASS_NAME) {
+			identifierKinds.put(nameId, kind);
+		}
+	}
+
+	/**
 	 * Reads a {@code HPROF_LOAD_CLASS} record far enough to classify its class name string ID as {@link IdentifierKind#CLASS_NAME}.
 	 *
 	 * @throws IOException If an error occurs while reading from the input stream.
@@ -236,7 +352,7 @@ public class AnonymizerRecordProcessor {
 		inStream.skipInt();        // Stack trace serial number
 
 		final long classNameId = inStream.readIdentifier(); // Class name string ID
-		identifierKinds.put(classNameId, IdentifierKind.CLASS_NAME);
+		classifyIdentifier(classNameId, IdentifierKind.CLASS_NAME);
 	}
 
 	/**
@@ -249,7 +365,7 @@ public class AnonymizerRecordProcessor {
 		inStream.skipIdentifier(); // Stack frame ID
 
 		final long methodNameId = inStream.readIdentifier(); // Method name string ID
-		identifierKinds.put(methodNameId, IdentifierKind.METHOD_NAME);
+		classifyIdentifier(methodNameId, IdentifierKind.METHOD_NAME);
 
 		inStream.skipIdentifier(); // Method signature string ID
 		inStream.skipIdentifier(); // Source file name string ID
@@ -286,7 +402,7 @@ public class AnonymizerRecordProcessor {
 		for (int i = 0; i < Short.toUnsignedInt(numberOfStaticFields); i++) {
 
 			final long staticFieldNameId = inStream.readIdentifier(); // Static field name string ID
-			identifierKinds.put(staticFieldNameId, IdentifierKind.VARIABLE_NAME);
+			classifyIdentifier(staticFieldNameId, IdentifierKind.VARIABLE_NAME);
 
 			inStream.skip(getDataTypeSize(inStream.readByte())); // Static field value
 		}
@@ -295,7 +411,7 @@ public class AnonymizerRecordProcessor {
 		for (int i = 0; i < Short.toUnsignedInt(numberOfInstanceFields); i++) {
 
 			final long instanceFieldNameId = inStream.readIdentifier(); // Instance field name string ID
-			identifierKinds.put(instanceFieldNameId, IdentifierKind.VARIABLE_NAME);
+			classifyIdentifier(instanceFieldNameId, IdentifierKind.VARIABLE_NAME);
 
 			inStream.skipByte(); // Instance field data type (no value follows here, only metadata)
 		}
