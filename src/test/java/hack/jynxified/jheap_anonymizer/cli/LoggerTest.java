@@ -2,6 +2,7 @@ package hack.jynxified.jheap_anonymizer.cli;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
@@ -12,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
@@ -61,6 +63,19 @@ class LoggerTest {
 
             verify(outMock).print("Processing background task with ID 42");
             verifyNoInteractions(errMock);
+        }
+
+        @Test
+        void shouldFlushStatusMessageImmediately() {
+            // Regression test: PrintWriter auto-flush does not apply to print(), so a throttled progress bar stayed
+            // in the buffer and did not show up until the end of processing.
+            final Logger logger = new Logger(outMock, errMock, false, false);
+
+            logger.status(" 42 %% |%s|\r", "==");
+
+            final InOrder inOrder = inOrder(outMock);
+            inOrder.verify(outMock).print(" 42 % |==|\r");
+            inOrder.verify(outMock).flush();
         }
     }
 

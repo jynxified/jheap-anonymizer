@@ -7,7 +7,9 @@ import java.math.RoundingMode;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.text.SimpleDateFormat;
+import java.time.Duration;
 import java.util.Date;
+import java.util.Locale;
 import java.util.concurrent.Callable;
 
 import hack.jynxified.jheap_anonymizer.cli.Logger;
@@ -52,7 +54,8 @@ import picocli.CommandLine.Option;
 public final class JHeapAnonymizerApplication implements Callable<Integer>
 {
 	private static final SimpleDateFormat DATE_FORMATTER = new SimpleDateFormat("yyyyMMdd-HHmmss");
-	private static final int BUFFER_SIZE = 1024000;
+	private static final int BUFFER_SIZE = 10 * 1024 * 1024; // 10 MiB
+	private static final long PROGRESS_BAR_UPDATE_INTERVAL_NANOS = 1_000_000_000L; // At most one update per second.
 
 	@Mixin
     private OutputMixin io;
@@ -65,6 +68,9 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	
 	private ObjectFactory objFactory = null;
 	private Logger logger = null;
+
+	private boolean progressBarShown = false;
+	private long lastProgressBarUpdateNanos = 0L;
 	
 	/**
 	 * The main entry point for the application. Initializes and executes the {@link JHeapAnonymizerApplication}
@@ -209,7 +215,7 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	    		
 	    		logger.info("Input file          : %s", inHprofFile.getAbsolutePath());
 	    		logger.info("Input file ID       : %s", inStream.getFileId());
-	    		logger.info("Input file size     : %d byte(s)", inHprofFile.length());
+	    		logger.info("Input file size     : %s", formatFileSize(inHprofFile.length()));
 	    		logger.info("Destination file    : %s", outHprofFile.getAbsolutePath());
 	    		logger.info("Anonymization level : %s", anonymizationLevel.name());
 	    		logger.info();
@@ -228,11 +234,11 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 
 	    				final HprofRecord record = inStream.nextRecord();
 	    				if( record == null ) {
-	    					finishProgressBar();
+	    					finishProgressBar(inStream.getBytesReadInTotal(), inHprofFile);
 	    					break;
 	    				}
 
-	    				showProgressBar(inStream.getBytesReadInTotal(), inHprofFile.length());
+	    				showProgressBar(inStream.getBytesReadInTotal(), inHprofFile);
 
 	    				processor.prescanDumpRecord(record);
 	    			}
@@ -248,13 +254,13 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 
 	    			final HprofRecord record = inStream.nextRecord();
 	    			if( record == null ) {
-	    				finishProgressBar();
+	    				finishProgressBar(inStream.getBytesReadInTotal(), inHprofFile);
 	    				break;
 	    			}
 
 	        		recordCntr++;
 
-					showProgressBar(inStream.getBytesReadInTotal(), inHprofFile.length());
+					showProgressBar(inStream.getBytesReadInTotal(), inHprofFile);
 
 	        		processor.processDumpRecord(record);
 	    		}
@@ -266,7 +272,7 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	    		final byte anonymizedPercentage = BigDecimal.valueOf(((double) bytesAnonymizedInTotal / (double) bytesReadInTotal) * 100).setScale(0, RoundingMode.HALF_UP).byteValue();
 	    		
 	    		logger.info();
-	    		logger.info("Finished processing heap dump file after %d ms.", elapsedTime);
+	    		logger.info("Finished processing heap dump file after %s.", formatDuration(elapsedTime));
 	    		logger.info("%d record(s) processed, %d of %d byte(s) were anonymized [%s %%].", 
 	    				recordCntr, bytesAnonymizedInTotal, bytesReadInTotal, anonymizedPercentage);
 	    		logger.info();
@@ -281,23 +287,76 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
     	logger.info();
     }
 
-	private void showProgressBar(final long currentValue, final long totalValue)
+	/**
+	 * Shows the progress bar, but redraws it at most once per {@link #PROGRESS_BAR_UPDATE_INTERVAL_NANOS}, since this
+	 * method is called once per record. The first call of a progress bar is always drawn; the final state is drawn by
+	 * {@link #finishProgressBar(long, File)}.
+	 */
+	private void showProgressBar(final long currentValue, final File inHprofFile)
 	{
-		final byte processedPercentage = BigDecimal.valueOf(((double) currentValue / (double) totalValue) * 100).setScale(0, RoundingMode.HALF_UP).byteValue();
-
-		if( !params.isVerboseMode() && !params.isUltraVerboseMode() ) {
-			logger.status(" \033[?25l%3d %% |%s|\r", processedPercentage, "=".repeat(processedPercentage)); // Progress bar with deactivated cursor.
+		if( params.isVerboseMode() || params.isUltraVerboseMode() ) {
+			return;
 		}
+
+		final long now = System.nanoTime();
+		if( progressBarShown && (now - lastProgressBarUpdateNanos) < PROGRESS_BAR_UPDATE_INTERVAL_NANOS ) {
+			return;
+		}
+
+		drawProgressBar(currentValue, inHprofFile);
+		progressBarShown = true;
+		lastProgressBarUpdateNanos = now;
 	}
 
 	/**
-	 * Completes a progress bar shown via {@link #showProgressBar(long, long)}: reactivates the cursor and moves to the
-	 * next line, so that a subsequent progress bar does not overwrite (and partially leave behind) the previous one.
+	 * Completes a progress bar shown via {@link #showProgressBar(long, File)}: draws the final state regardless of the
+	 * update interval (i.e. 100 % once the whole file has been read), reactivates the cursor and moves to the next
+	 * line, so that a subsequent progress bar does not overwrite (and partially leave behind) the previous one.
 	 */
-	private void finishProgressBar()
+	private void finishProgressBar(final long currentValue, final File inHprofFile)
 	{
 		if( !params.isVerboseMode() && !params.isUltraVerboseMode() ) {
+			drawProgressBar(currentValue, inHprofFile);
 			logger.status("\033[?25h\n"); // Reactivate cursor...
 		}
+		progressBarShown = false;
+	}
+
+	private void drawProgressBar(final long currentValue, final File inHprofFile)
+	{
+		final byte processedPercentage = BigDecimal.valueOf(((double) currentValue / (double) inHprofFile.length()) * 100).setScale(0, RoundingMode.HALF_UP).byteValue();
+		logger.status(" \033[?25l%3d %% |%s|\r", processedPercentage, "=".repeat(processedPercentage)); // Progress bar with deactivated cursor.
+	}
+
+	/**
+	 * Formats a file size as byte count and, from 1 KB on, additionally in the largest fitting unit (KB, MB or GB,
+	 * each based on 1024), e.g. {@code "4294967296 byte(s) (4.00 GB)"}.
+	 */
+	static String formatFileSize(final long sizeInBytes)
+	{
+		final String[] units = {"KB", "MB", "GB"};
+
+		if( sizeInBytes < 1024L ) {
+			return String.format("%d byte(s)", sizeInBytes);
+		}
+
+		double size = sizeInBytes / 1024.0;
+		int unitIndex = 0;
+		while( size >= 1024.0 && unitIndex < units.length - 1 ) {
+			size /= 1024.0;
+			unitIndex++;
+		}
+		return String.format(Locale.ROOT, "%d byte(s) (%.2f %s)", sizeInBytes, size, units[unitIndex]);
+	}
+
+	/**
+	 * Formats a duration as {@code hours:minutes:seconds.milliseconds}, e.g. {@code "01:02:03.045"}. Hours are not
+	 * wrapped at 24, so longer durations show more than two hour digits if needed.
+	 */
+	static String formatDuration(final long durationInMillis)
+	{
+		final Duration duration = Duration.ofMillis(durationInMillis);
+		return String.format("%02d:%02d:%02d.%03d",
+				duration.toHours(), duration.toMinutesPart(), duration.toSecondsPart(), duration.toMillisPart());
 	}
 }

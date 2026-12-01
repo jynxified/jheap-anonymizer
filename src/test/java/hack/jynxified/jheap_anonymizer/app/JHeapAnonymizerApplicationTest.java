@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
@@ -357,11 +358,24 @@ class JHeapAnonymizerApplicationTest {
                 assertThat(percentages.get(percentages.size() - 1)).isEqualTo(100);
             }
 
-            // Both passes show one progress update per record; the reset stream yields the same records again.
-            assertThat(progressPercentages(progressBars[0])).isEqualTo(progressPercentages(progressBars[1]));
-
             // The statistics refer to the regular pass only, i.e. the file is not counted twice.
             assertThat(output).contains(String.format("of %d byte(s) were anonymized", Files.size(inputFile)));
+        }
+
+        @Test
+        void shouldThrottleProgressBarUpdatesButAlwaysShowFinalState() throws Exception {
+            // The test dump has 8 top-level records. Unthrottled, each of them redraws the progress bar; throttled,
+            // only the first update and the final state are drawn while the whole run takes less than a second.
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+
+            final long start = System.nanoTime();
+            final int exitCode = app.call();
+            final long elapsedSeconds = (System.nanoTime() - start) / 1_000_000_000L;
+
+            assertThat(exitCode).isEqualTo(0);
+            final List<Integer> percentages = progressPercentages();
+            assertThat(percentages).hasSizeBetween(2, 2 + (int) elapsedSeconds);
+            assertThat(percentages.get(percentages.size() - 1)).isEqualTo(100);
         }
 
         @Test
@@ -374,6 +388,74 @@ class JHeapAnonymizerApplicationTest {
             assertThat(exitCode).isEqualTo(0);
             assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
             assertThat(progressPercentages()).isEmpty();
+        }
+
+        @Test
+        void shouldPrintInputFileSizeWithUnit() throws Exception {
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+
+            app.call();
+
+            assertThat(outBuffer.toString())
+                    .contains("Input file size     : " + JHeapAnonymizerApplication.formatFileSize(Files.size(inputFile)));
+        }
+
+        @Test
+        void shouldPrintProcessingDurationAsHoursMinutesSecondsMillis() throws Exception {
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+
+            app.call();
+
+            assertThat(outBuffer.toString())
+                    .containsPattern("Finished processing heap dump file after \\d{2,}:\\d{2}:\\d{2}\\.\\d{3}\\.");
+        }
+    }
+
+    /**
+     * Tests for {@link JHeapAnonymizerApplication#formatFileSize(long)}.
+     */
+    @Nested
+    class FormatFileSizeTests {
+
+        @ParameterizedTest
+        @CsvSource(delimiter = '|', value = {
+                "0          | 0 byte(s)",
+                "1023       | 1023 byte(s)",
+                "1024       | 1024 byte(s) (1.00 KB)",
+                "1536       | 1536 byte(s) (1.50 KB)",
+                "1048575    | 1048575 byte(s) (1024.00 KB)",
+                "1048576    | 1048576 byte(s) (1.00 MB)",
+                "10485760   | 10485760 byte(s) (10.00 MB)",
+                "1073741824 | 1073741824 byte(s) (1.00 GB)",
+                "4294967296 | 4294967296 byte(s) (4.00 GB)",
+                "2199023255552 | 2199023255552 byte(s) (2048.00 GB)"
+        })
+        void shouldShowBytesAndLargestFittingUnit(final long sizeInBytes, final String expected) {
+            assertThat(JHeapAnonymizerApplication.formatFileSize(sizeInBytes)).isEqualTo(expected);
+        }
+    }
+
+    /**
+     * Tests for {@link JHeapAnonymizerApplication#formatDuration(long)}.
+     */
+    @Nested
+    class FormatDurationTests {
+
+        @ParameterizedTest
+        @CsvSource(delimiter = '|', value = {
+                "0         | 00:00:00.000",
+                "7         | 00:00:00.007",
+                "999       | 00:00:00.999",
+                "1000      | 00:00:01.000",
+                "59999     | 00:00:59.999",
+                "60000     | 00:01:00.000",
+                "3599999   | 00:59:59.999",
+                "3723045   | 01:02:03.045",
+                "90000000  | 25:00:00.000",
+                "360000000 | 100:00:00.000"
+        })
+        void shouldFormatAsHoursMinutesSecondsMillis(final long durationInMillis, final String expected) {
+            assertThat(JHeapAnonymizerApplication.formatDuration(durationInMillis)).isEqualTo(expected);
         }
     }
 

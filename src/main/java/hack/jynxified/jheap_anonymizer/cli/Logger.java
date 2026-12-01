@@ -19,6 +19,7 @@ public class Logger {
 	
 	public void status(final String message, final Object ... objects) {
 		out.print(String.format(message, objects));
+		out.flush(); // print() does not trigger auto-flush; without this, status lines (e.g. a progress bar) stay buffered.
 	}
 	
 	public void info(final String message, final Object ... objects) {
