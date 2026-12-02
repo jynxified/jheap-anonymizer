@@ -3,14 +3,19 @@ package hack.jynxified.jheap_anonymizer.app;
 import java.io.IOException;
 import java.lang.module.ModuleFinder;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
+import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 import hack.jynxified.jheap_anonymizer.cli.Logger;
 import hack.jynxified.jheap_anonymizer.cli.ParamsMixin;
@@ -22,14 +27,25 @@ import hack.jynxified.jheap_anonymizer.ioc.ObjectRegistrar;
  * <p>All segments of a dump are either written unchanged to the target file or anonymized beforehand.</p>
  * 
  * <p>Anonymization is generally performed by replacing all relevant bytes with the character '{@code X}'. The only
- * exception is values in UTF-8 segments. Since some of these represent critical identifiers, they are replaced by a SHA-256
- * checksum of their value, except for JDK class names and the structure of array class names, which analyzers rely on.</p>
+ * exception is values in UTF-8 segments. Since some of these represent critical identifiers, they are replaced by an
+ * HMAC-SHA256 of their value, except for JDK class names and the structure of array class names, which analyzers rely on.
+ * The HMAC key is a secret random value generated per processor (and therefore per heap dump file) and never written
+ * anywhere, so anonymized names cannot be recovered by hashing guessed names (dictionary attack).</p>
  * 
  * <p><strong>Important note:</strong> This class is NOT thread-safe.</p>
  */
 public class AnonymizerRecordProcessor {
 
 	private static final HexFormat HEX_FORMAT = HexFormat.of();
+
+	/** Algorithm used to anonymize names; keyed, so that hashes of guessed names cannot be compared. */
+	private static final String NAME_HASH_ALGORITHM = "HmacSHA256";
+
+	/** Length of the secret random key for {@link #NAME_HASH_ALGORITHM} in bytes (equals the SHA-256 output size). */
+	static final int NAME_HASH_KEY_LENGTH = 32;
+
+	/** Cryptographically strong source for the secret per-file name hash keys. */
+	private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
 	/**
 	 * All packages of the JDK in internal form (e.g. {@code java/lang}), determined from the modules of the Java runtime
@@ -76,19 +92,45 @@ public class AnonymizerRecordProcessor {
 	private final byte[] anonymizedDataBuffer;
 	final Map<Long, IdentifierKind> identifierKinds;
 	private final Map<Long, ClassMetaInfo> classInfoMap;
-	private final MessageDigest checksumDigester;
+	/** Keyed hash for names; only initialized at {@link AnonymizationLevel#MAXIMUM}, otherwise {@code null}. */
+	private final Mac nameHasher;
 
 	private long totalBytesAnonymized = 0;
 	
 	/**
-	 * Creates a new instance of the class.
+	 * Creates a new instance of the class with a new secret random key for anonymizing names. Since one instance
+	 * processes exactly one heap dump file, every file gets its own key, so equal names in different files are
+	 * anonymized differently.
 	 *
 	 * @param inStream  An HPROF input stream used to read the original heap dump file.
 	 * @param outStream An HPROF output stream used to write the anonymized data to a new HPROF file.
 	 * @throws IOException If the processor fails to initialize.
 	 */
 	public AnonymizerRecordProcessor(final HprofInputStream inStream, final HprofOutputStream outStream) throws IOException {
-		
+		this(inStream, outStream, generateNameHashKey());
+	}
+
+	/**
+	 * Creates a new instance of the class with the given secret key for anonymizing names. Intended for tests that need
+	 * reproducible anonymized names.
+	 *
+	 * @param inStream     An HPROF input stream used to read the original heap dump file.
+	 * @param outStream    An HPROF output stream used to write the anonymized data to a new HPROF file.
+	 * @param nameHashKey  The secret key for anonymizing names; at least {@link #NAME_HASH_KEY_LENGTH} bytes. The array
+	 *                     is copied, so the caller may wipe it afterwards.
+	 * @throws IOException If the processor fails to initialize.
+	 * @throws NullPointerException If {@code nameHashKey} is {@code null}.
+	 * @throws IllegalArgumentException If {@code nameHashKey} is shorter than {@link #NAME_HASH_KEY_LENGTH} bytes.
+	 */
+	AnonymizerRecordProcessor(final HprofInputStream inStream, final HprofOutputStream outStream,
+			final byte[] nameHashKey) throws IOException {
+
+		Objects.requireNonNull(nameHashKey, "nameHashKey is null");
+		if (nameHashKey.length < NAME_HASH_KEY_LENGTH) {
+			throw new IllegalArgumentException(String.format(
+					"nameHashKey must have at least %d bytes, but has %d", NAME_HASH_KEY_LENGTH, nameHashKey.length));
+		}
+
 		this.logger = ObjectRegistrar.get(Logger.class);
 		this.inStream = inStream;
 		this.outStream = outStream;
@@ -100,10 +142,34 @@ public class AnonymizerRecordProcessor {
 		identifierKinds = new HashMap<>(1000);
 		classInfoMap = new HashMap<>(1000);
 		
+		nameHasher = level.isAtLeast(AnonymizationLevel.MAXIMUM) ? createNameHasher(nameHashKey) : null;
+	}
+
+	/**
+	 * Generates a new secret random key for anonymizing names.
+	 *
+	 * @return A new key of {@link #NAME_HASH_KEY_LENGTH} random bytes.
+	 */
+	private static byte[] generateNameHashKey() {
+		final byte[] key = new byte[NAME_HASH_KEY_LENGTH];
+		SECURE_RANDOM.nextBytes(key);
+		return key;
+	}
+
+	/**
+	 * Creates the keyed hash used to anonymize names.
+	 *
+	 * @param nameHashKey The secret key; at least {@link #NAME_HASH_KEY_LENGTH} bytes.
+	 * @return A {@link Mac} initialized with the given key.
+	 * @throws IOException If the algorithm is not available or the key is rejected.
+	 */
+	private static Mac createNameHasher(final byte[] nameHashKey) throws IOException {
 		try {
-			checksumDigester = level.isAtLeast(AnonymizationLevel.MAXIMUM) ? MessageDigest.getInstance("SHA-256") : null;
-		} catch(NoSuchAlgorithmException e) {
-			throw new IOException("Failed to initialize checksum digester", e);
+			final Mac mac = Mac.getInstance(NAME_HASH_ALGORITHM);
+			mac.init(new SecretKeySpec(nameHashKey, NAME_HASH_ALGORITHM));
+			return mac;
+		} catch (final NoSuchAlgorithmException | InvalidKeyException e) {
+			throw new IOException("Failed to initialize the " + NAME_HASH_ALGORITHM + " name hasher", e);
 		}
 	}
 	
@@ -278,15 +344,15 @@ public class AnonymizerRecordProcessor {
 	}
 
 	/**
-	 * Returns the prefix of the given identifier kind followed by the hex-encoded SHA-256 checksum of the given value.
+	 * Returns the prefix of the given identifier kind followed by the hex-encoded HMAC-SHA256 of the given value, keyed
+	 * with this processor's secret key.
 	 *
 	 * @param kind The kind of identifier, which determines the prefix.
-	 * @param value The value to compute the checksum of.
-	 * @return The prefixed checksum, UTF-8 encoded.
+	 * @param value The value to compute the keyed hash of.
+	 * @return The prefixed keyed hash, UTF-8 encoded.
 	 */
 	private byte[] prefixedChecksum(final IdentifierKind kind, final byte[] value) {
-		checksumDigester.reset();
-		final String hash = HEX_FORMAT.formatHex(checksumDigester.digest(value));
+		final String hash = HEX_FORMAT.formatHex(nameHasher.doFinal(value));
 		return (kind.getPrefix() + hash).getBytes(StandardCharsets.UTF_8);
 	}
 

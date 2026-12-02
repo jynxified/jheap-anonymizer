@@ -15,6 +15,7 @@ import java.util.concurrent.Callable;
 import hack.jynxified.jheap_anonymizer.cli.Logger;
 import hack.jynxified.jheap_anonymizer.cli.OutputMixin;
 import hack.jynxified.jheap_anonymizer.cli.ParamsMixin;
+import hack.jynxified.jheap_anonymizer.cli.ProgressBar;
 import hack.jynxified.jheap_anonymizer.ioc.ObjectFactory;
 import hack.jynxified.jheap_anonymizer.ioc.ObjectRegistrar;
 import picocli.CommandLine;
@@ -30,8 +31,8 @@ import picocli.CommandLine.Option;
  * <ul>
  * <li><code><strong>STANDARD</strong></code>: Anonymizes live data.</li>
  * <li><code><strong>EXTENDED</strong></code>: Anonymizes live data, constants and static variable values.</li>
- * <li><code><strong>MAXIMUM</strong></code>: Anonymizes live data, constants, static variable values, and all internal names and values,
- * except JDK class names and the structure of array class names.</li>
+ * <li><code><strong>MAXIMUM</strong></code>: Anonymizes live data, constants, static variable values, and all internal
+ * names and values, except JDK class names and the structure of array class names.</li>
  * </ul>
  * </p>
  * <p>
@@ -55,7 +56,6 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 {
 	private static final SimpleDateFormat DATE_FORMATTER = new SimpleDateFormat("yyyyMMdd-HHmmss");
 	private static final int BUFFER_SIZE = 10 * 1024 * 1024; // 10 MiB
-	private static final long PROGRESS_BAR_UPDATE_INTERVAL_NANOS = 1_000_000_000L; // At most one update per second.
 
 	@Mixin
     private OutputMixin io;
@@ -69,9 +69,21 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	private ObjectFactory objFactory = null;
 	private Logger logger = null;
 
-	private boolean progressBarShown = false;
-	private long lastProgressBarUpdateNanos = 0L;
-	
+	/**
+	 * Handles a single record during a pass over a heap dump.
+	 */
+	@FunctionalInterface
+	private interface RecordHandler
+	{
+		/**
+		 * Handles the given record.
+		 *
+		 * @param record The record read from the heap dump; never {@code null}.
+		 * @throws IOException If the record cannot be processed.
+		 */
+		void handle(HprofRecord record) throws IOException;
+	}
+
 	/**
 	 * The main entry point for the application. Initializes and executes the {@link JHeapAnonymizerApplication}
 	 * command-line interface with the provided arguments and terminates the JVM with the resulting exit code.
@@ -80,9 +92,8 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	 */
 	public static void main(final String[] args)
     {
-		Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            System.out.print("\033[?25h");
-        }));
+		// Restores the cursor if the JVM is terminated (e.g. by Ctrl+C) while a progress bar has hidden it.
+		Runtime.getRuntime().addShutdownHook(new Thread(() -> ProgressBar.restoreCursorIfHidden(System.out)));
 		
     	System.exit(new CommandLine(new JHeapAnonymizerApplication()).execute(args));
     }
@@ -212,10 +223,11 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	    		final HprofOutputStream outStream = objFactory.createHprofOutputStream(outHprofFile, BUFFER_SIZE, inStream)) {
 	
 	    		final long startTime = System.currentTimeMillis();
-	    		
+	    		final long inHprofFileSize = inHprofFile.length();
+
 	    		logger.info("Input file          : %s", inHprofFile.getAbsolutePath());
 	    		logger.info("Input file ID       : %s", inStream.getFileId());
-	    		logger.info("Input file size     : %s", formatFileSize(inHprofFile.length()));
+	    		logger.info("Input file size     : %s", formatFileSize(inHprofFileSize));
 	    		logger.info("Destination file    : %s", outHprofFile.getAbsolutePath());
 	    		logger.info("Anonymization level : %s", anonymizationLevel.name());
 	    		logger.info();
@@ -229,41 +241,12 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	    		if (anonymizationLevel.isAtLeast(AnonymizationLevel.MAXIMUM)) {
 
 	    			logger.info("Pre-scanning heap dump to classify identifiers...");
-
-	    			while(true) {
-
-	    				final HprofRecord record = inStream.nextRecord();
-	    				if( record == null ) {
-	    					finishProgressBar(inStream.getBytesReadInTotal(), inHprofFile);
-	    					break;
-	    				}
-
-	    				showProgressBar(inStream.getBytesReadInTotal(), inHprofFile);
-
-	    				processor.prescanDumpRecord(record);
-	    			}
-
+	    			processAllRecords(inStream, inHprofFileSize, processor::prescanDumpRecord);
 	    			inStream.clear();
 	    		}
 
-	    		long recordCntr = 0;
-
 				logger.info("Anonymizing heap dump...");
-
-	    		while(true) {
-
-	    			final HprofRecord record = inStream.nextRecord();
-	    			if( record == null ) {
-	    				finishProgressBar(inStream.getBytesReadInTotal(), inHprofFile);
-	    				break;
-	    			}
-
-	        		recordCntr++;
-
-					showProgressBar(inStream.getBytesReadInTotal(), inHprofFile);
-
-	        		processor.processDumpRecord(record);
-	    		}
+	    		final long recordCntr = processAllRecords(inStream, inHprofFileSize, processor::processDumpRecord);
 	    		
 	    		// Print status information on processed file.
 	    		final long elapsedTime = System.currentTimeMillis() - startTime;
@@ -288,44 +271,35 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
     }
 
 	/**
-	 * Shows the progress bar, but redraws it at most once per {@link #PROGRESS_BAR_UPDATE_INTERVAL_NANOS}, since this
-	 * method is called once per record. The first call of a progress bar is always drawn; the final state is drawn by
-	 * {@link #finishProgressBar(long, File)}.
+	 * Reads all remaining records of the heap dump, passes each of them to the given handler and shows the progress
+	 * meanwhile. The progress bar is updated after every read, including the final one at the end of the file, so
+	 * that it always ends with the actual final state (100 % once the whole file has been read).
+	 *
+	 * @param inStream The heap dump to read from.
+	 * @param fileSize The size of the heap dump file in bytes, which represents 100 %.
+	 * @param handler The handler called for each record.
+	 * @return The number of records read.
+	 * @throws IOException If a record cannot be read or handled.
 	 */
-	private void showProgressBar(final long currentValue, final File inHprofFile)
+	private long processAllRecords(final HprofInputStream inStream, final long fileSize, final RecordHandler handler)
+			throws IOException
 	{
-		if( params.isVerboseMode() || params.isUltraVerboseMode() ) {
-			return;
+		long recordCount = 0L;
+
+		try( final ProgressBar progressBar = objFactory.createProgressBar(logger, fileSize) ) {
+			HprofRecord record = inStream.nextRecord();
+			progressBar.update(inStream.getBytesReadInTotal());
+
+			while( record != null ) {
+				recordCount++;
+				handler.handle(record);
+
+				record = inStream.nextRecord();
+				progressBar.update(inStream.getBytesReadInTotal());
+			}
 		}
 
-		final long now = System.nanoTime();
-		if( progressBarShown && (now - lastProgressBarUpdateNanos) < PROGRESS_BAR_UPDATE_INTERVAL_NANOS ) {
-			return;
-		}
-
-		drawProgressBar(currentValue, inHprofFile);
-		progressBarShown = true;
-		lastProgressBarUpdateNanos = now;
-	}
-
-	/**
-	 * Completes a progress bar shown via {@link #showProgressBar(long, File)}: draws the final state regardless of the
-	 * update interval (i.e. 100 % once the whole file has been read), reactivates the cursor and moves to the next
-	 * line, so that a subsequent progress bar does not overwrite (and partially leave behind) the previous one.
-	 */
-	private void finishProgressBar(final long currentValue, final File inHprofFile)
-	{
-		if( !params.isVerboseMode() && !params.isUltraVerboseMode() ) {
-			drawProgressBar(currentValue, inHprofFile);
-			logger.status("\033[?25h\n"); // Reactivate cursor...
-		}
-		progressBarShown = false;
-	}
-
-	private void drawProgressBar(final long currentValue, final File inHprofFile)
-	{
-		final byte processedPercentage = BigDecimal.valueOf(((double) currentValue / (double) inHprofFile.length()) * 100).setScale(0, RoundingMode.HALF_UP).byteValue();
-		logger.status(" \033[?25l%3d %% |%s|\r", processedPercentage, "=".repeat(processedPercentage)); // Progress bar with deactivated cursor.
+		return recordCount;
 	}
 
 	/**

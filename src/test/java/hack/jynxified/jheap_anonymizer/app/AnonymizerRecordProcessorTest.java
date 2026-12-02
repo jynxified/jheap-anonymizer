@@ -18,10 +18,15 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.Map;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -59,6 +64,35 @@ class AnonymizerRecordProcessorTest {
 
     @Mock
     private HprofRecord recordMock;
+
+    /** Fixed name hash key, so that tests can compute the expected anonymized names. */
+    private static final byte[] FIXED_NAME_HASH_KEY = new byte[AnonymizerRecordProcessor.NAME_HASH_KEY_LENGTH];
+
+    /**
+     * Computes the hex-encoded HMAC-SHA256 of the given text, as the processor does for names.
+     *
+     * @param key The HMAC key.
+     * @param text The text to hash.
+     * @return The hex-encoded HMAC-SHA256.
+     * @throws Exception If HMAC-SHA256 is not available.
+     */
+    private static String hmacSha256Hex(final byte[] key, final String text) throws Exception {
+        final Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key, "HmacSHA256"));
+        return HexFormat.of().formatHex(mac.doFinal(text.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    /**
+     * Computes the hex-encoded plain (unkeyed) SHA-256 of the given text, which a dictionary attack would compare.
+     *
+     * @param text The text to hash.
+     * @return The hex-encoded SHA-256.
+     * @throws Exception If SHA-256 is not available.
+     */
+    private static String plainSha256Hex(final String text) throws Exception {
+        return HexFormat.of().formatHex(
+                MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+    }
 
     @BeforeEach
     void setUpRegistry() throws Exception {
@@ -298,6 +332,154 @@ class AnonymizerRecordProcessorTest {
         }
     }
 
+    /**
+     * Tests for the secret per-file key that makes anonymized names resistant to dictionary attacks.
+     */
+    @Nested
+    class NameHashKeyTests {
+
+        private static final String CLASS_NAME = "com/example/secretcorp/PayrollService";
+
+        /**
+         * Creates a processor at MAXIMUM level, either with a random key ({@code key == null}) or the given key.
+         *
+         * @param key The name hash key, or {@code null} for the public constructor with a random key.
+         * @return The new processor.
+         * @throws IOException If the processor fails to initialize.
+         */
+        private AnonymizerRecordProcessor createMaximumProcessor(final byte[] key) throws IOException {
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
+            return key == null
+                    ? new AnonymizerRecordProcessor(inStreamMock, outStreamMock)
+                    : new AnonymizerRecordProcessor(inStreamMock, outStreamMock, key);
+        }
+
+        /**
+         * Anonymizes the given class name with the given processor.
+         *
+         * @param processor The processor.
+         * @param className The class name in internal form.
+         * @return The anonymized class name.
+         */
+        private String anonymize(final AnonymizerRecordProcessor processor, final String className) {
+            return new String(processor.anonymizeClassName(className.getBytes(StandardCharsets.UTF_8)),
+                    StandardCharsets.UTF_8);
+        }
+
+        /** Verifies that a name cannot be recovered by comparing it with the plain SHA-256 of a guessed name. */
+        @Test
+        @DisplayName("Anonymized name differs from the unkeyed SHA-256 of the original name")
+        void shouldNotMatchPlainSha256WhenNameIsAnonymized() throws Exception {
+            // Given
+            final AnonymizerRecordProcessor processor = createMaximumProcessor(null);
+
+            // When
+            final String anonymized = anonymize(processor, CLASS_NAME);
+
+            // Then
+            assertThat(anonymized)
+                    .matches("class_[0-9a-f]{64}")
+                    .isNotEqualTo("class_" + plainSha256Hex(CLASS_NAME));
+        }
+
+        /** Verifies that every processor, i.e. every heap dump file, gets its own random key. */
+        @Test
+        @DisplayName("Two processors with random keys anonymize the same name differently")
+        void shouldProduceDifferentNamesWhenProcessorsUseRandomKeys() throws Exception {
+            // Given
+            final AnonymizerRecordProcessor firstProcessor = createMaximumProcessor(null);
+            final AnonymizerRecordProcessor secondProcessor = createMaximumProcessor(null);
+
+            // When
+            final String firstAnonymized = anonymize(firstProcessor, CLASS_NAME);
+            final String secondAnonymized = anonymize(secondProcessor, CLASS_NAME);
+
+            // Then
+            assertThat(firstAnonymized).isNotEqualTo(secondAnonymized);
+        }
+
+        /** Verifies that names stay consistent within one heap dump file, so that references keep working. */
+        @Test
+        @DisplayName("One processor anonymizes the same name identically every time")
+        void shouldProduceSameNameWhenSameProcessorAnonymizesTwice() throws Exception {
+            // Given
+            final AnonymizerRecordProcessor processor = createMaximumProcessor(null);
+
+            // When
+            final String firstAnonymized = anonymize(processor, CLASS_NAME);
+            final String secondAnonymized = anonymize(processor, CLASS_NAME);
+
+            // Then
+            assertThat(firstAnonymized).isEqualTo(secondAnonymized);
+        }
+
+        /** Verifies that the given key is used as HMAC-SHA256 key. */
+        @Test
+        @DisplayName("Given key yields the HMAC-SHA256 of the name")
+        void shouldUseHmacSha256WithGivenKeyWhenKeyIsProvided() throws Exception {
+            // Given
+            final byte[] key = new byte[AnonymizerRecordProcessor.NAME_HASH_KEY_LENGTH];
+            Arrays.fill(key, (byte) 0x5A);
+            final AnonymizerRecordProcessor processor = createMaximumProcessor(key);
+
+            // When
+            final String anonymized = anonymize(processor, CLASS_NAME);
+
+            // Then
+            assertThat(anonymized).isEqualTo("class_" + hmacSha256Hex(key, CLASS_NAME));
+        }
+
+        /** Verifies that a missing key is rejected. */
+        @Test
+        @DisplayName("Null key is rejected")
+        void shouldThrowNullPointerExceptionWhenKeyIsNull() {
+            // Given
+            final byte[] key = null;
+
+            // When / Then
+            assertThatThrownBy(() -> new AnonymizerRecordProcessor(inStreamMock, outStreamMock, key))
+                    .isInstanceOf(NullPointerException.class)
+                    .hasMessageContaining("nameHashKey");
+        }
+
+        /**
+         * Verifies that keys shorter than the minimum length are rejected.
+         *
+         * @param length The key length in bytes.
+         */
+        @ParameterizedTest
+        @ValueSource(ints = { 0, 1, AnonymizerRecordProcessor.NAME_HASH_KEY_LENGTH - 1 })
+        @DisplayName("Too short keys are rejected")
+        void shouldThrowIllegalArgumentExceptionWhenKeyIsTooShort(final int length) {
+            // Given
+            final byte[] key = new byte[length];
+
+            // When / Then
+            assertThatThrownBy(() -> new AnonymizerRecordProcessor(inStreamMock, outStreamMock, key))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("at least " + AnonymizerRecordProcessor.NAME_HASH_KEY_LENGTH);
+        }
+
+        /**
+         * Verifies that keys of at least the minimum length are accepted.
+         *
+         * @param length The key length in bytes.
+         */
+        @ParameterizedTest
+        @ValueSource(ints = { AnonymizerRecordProcessor.NAME_HASH_KEY_LENGTH, 64 })
+        @DisplayName("Keys of at least the minimum length are accepted")
+        void shouldAcceptKeyWhenKeyHasAtLeastMinimumLength(final int length) throws Exception {
+            // Given
+            final byte[] key = new byte[length];
+
+            // When
+            final AnonymizerRecordProcessor processor = createMaximumProcessor(key);
+
+            // Then
+            assertThat(anonymize(processor, CLASS_NAME)).isEqualTo("class_" + hmacSha256Hex(key, CLASS_NAME));
+        }
+    }
+
     @Nested
     class Utf8NamesAnonymizationTests {
 
@@ -324,7 +506,7 @@ class AnonymizerRecordProcessorTest {
             assertThat(writtenUtf8)
                     .doesNotContain("com/example/MyClass")
                     .startsWith("class_")
-                    .hasSize("class_".length() + 64); // prefix + SHA-256 hex length
+                    .hasSize("class_".length() + 64); // prefix + HMAC-SHA256 hex length
         }
 
         @Test
@@ -934,16 +1116,15 @@ class AnonymizerRecordProcessorTest {
         @BeforeEach
         void setUpMaximumLevel() throws IOException {
             when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
-            processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock);
+            processor = new AnonymizerRecordProcessor(inStreamMock, outStreamMock, FIXED_NAME_HASH_KEY);
         }
 
         private String anonymize(final String className) {
             return new String(processor.anonymizeClassName(className.getBytes(StandardCharsets.UTF_8)), StandardCharsets.UTF_8);
         }
 
-        private static String sha256Hex(final String text) throws Exception {
-            return HexFormat.of().formatHex(
-                    MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
+        private String keyedHashHex(final String text) throws Exception {
+            return hmacSha256Hex(FIXED_NAME_HASH_KEY, text);
         }
 
         @ParameterizedTest
@@ -974,7 +1155,7 @@ class AnonymizerRecordProcessorTest {
                 "Secret"                          // Unnamed package
         })
         void shouldHashNonJdkClassNames(final String className) throws Exception {
-            assertThat(anonymize(className)).isEqualTo("class_" + sha256Hex(className));
+            assertThat(anonymize(className)).isEqualTo("class_" + keyedHashHex(className));
         }
 
         @ParameterizedTest
@@ -998,7 +1179,7 @@ class AnonymizerRecordProcessorTest {
         void shouldHashOnlyElementClassNameOfObjectArray(final String className, final String expectedStart,
                 final String elementClassName) throws Exception {
             assertThat(anonymize(className))
-                    .isEqualTo(expectedStart + "class_" + sha256Hex(elementClassName) + ";")
+                    .isEqualTo(expectedStart + "class_" + keyedHashHex(elementClassName) + ";")
                     // Must match the anonymized name of the element class itself, so the array remains linked to it.
                     .isEqualTo(expectedStart + anonymize(elementClassName) + ";");
         }
@@ -1006,7 +1187,7 @@ class AnonymizerRecordProcessorTest {
         @ParameterizedTest
         @ValueSource(strings = { "[", "[X", "[L;", "[Lcom/example/Secret", "[IJ" })
         void shouldHashMalformedArrayClassNamesAsAWhole(final String className) throws Exception {
-            assertThat(anonymize(className)).isEqualTo("class_" + sha256Hex(className));
+            assertThat(anonymize(className)).isEqualTo("class_" + keyedHashHex(className));
         }
 
         @Test
@@ -1047,7 +1228,7 @@ class AnonymizerRecordProcessorTest {
             final ArgumentCaptor<byte[]> contentCaptor = ArgumentCaptor.forClass(byte[].class);
             verify(outStreamMock).write(contentCaptor.capture());
             assertThat(new String(contentCaptor.getValue(), StandardCharsets.UTF_8))
-                    .isEqualTo(kind.getPrefix() + sha256Hex(content));
+                    .isEqualTo(kind.getPrefix() + keyedHashHex(content));
         }
 
         @Test

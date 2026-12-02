@@ -1,6 +1,30 @@
+# Build output
 target/
+out/
+bin/
+*.class
+dependency-reduced-pom.xml
+
+# IDE files
 .project
 .classpath
 .settings
 .idea
+*.iml
+.vscode/
+
+# Secrets and local settings
+.env
+.env.*
+.claude/settings.local.json
+
+# Logs, OS and editor files
+*.log
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Review results
 .findings.txt
+.manual-tests.txt

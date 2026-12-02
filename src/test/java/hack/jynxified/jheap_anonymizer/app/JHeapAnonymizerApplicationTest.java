@@ -19,8 +19,10 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -178,12 +180,16 @@ class JHeapAnonymizerApplicationTest {
     @Nested
     class HeapDumpProcessingTests {
 
-        private static final Pattern PROGRESS_PATTERN = Pattern.compile("\u001B\\[\\?25l\\s*(-?\\d+) % \\|(=*)\\|");
+        /** Matches a plain progress line (tests do not run in a terminal), e.g. {@code " 50 % | 1.2 MB/s | ETA ..."}. */
+        private static final Pattern PROGRESS_PATTERN = Pattern.compile("(?m)^\\s*(\\d+) % \\| .+/s \\| ETA ");
 
         private static final String CLASS_NAME = "com/example/Secret";
         private static final String METHOD_NAME = "doWork";
         private static final String FIELD_NAME = "password";
         private static final String SIGNATURE = "()V";
+
+        /** Matches a hex-encoded HMAC-SHA256 as used for anonymized names. */
+        private static final String HASH_REGEX = "[0-9a-f]{64}";
 
         private Path destinationDir;
         private Path inputFile;
@@ -236,9 +242,7 @@ class JHeapAnonymizerApplicationTest {
             final List<Integer> percentages = new ArrayList<>();
             final Matcher matcher = PROGRESS_PATTERN.matcher(text);
             while (matcher.find()) {
-                final int percentage = Integer.parseInt(matcher.group(1));
-                assertThat(matcher.group(2)).hasSize(Math.max(percentage, 0));
-                percentages.add(percentage);
+                percentages.add(Integer.parseInt(matcher.group(1)));
             }
             return percentages;
         }
@@ -255,12 +259,43 @@ class JHeapAnonymizerApplicationTest {
 
             final String output = new String(readSingleOutputFile(), StandardCharsets.ISO_8859_1);
             assertThat(output)
-                    .contains("class_" + sha256Hex(CLASS_NAME))
-                    .contains("method_" + sha256Hex(METHOD_NAME))
-                    .contains("variable_" + sha256Hex(FIELD_NAME))
-                    .contains(sha256Hex(SIGNATURE))
-                    .doesNotContain("_" + sha256Hex(SIGNATURE))
-                    .doesNotContain(CLASS_NAME, METHOD_NAME, FIELD_NAME);
+                    .containsPattern("class_" + HASH_REGEX)
+                    .containsPattern("method_" + HASH_REGEX)
+                    .containsPattern("variable_" + HASH_REGEX)
+                    // The signature is hashed without prefix, since its ID is never classified.
+                    .containsPattern("(?<![_0-9a-f])" + HASH_REGEX)
+                    .doesNotContain(CLASS_NAME, METHOD_NAME, FIELD_NAME, SIGNATURE)
+                    // Names must not be recoverable by comparing them with the unkeyed SHA-256 of guessed names.
+                    .doesNotContain(sha256Hex(CLASS_NAME), sha256Hex(METHOD_NAME), sha256Hex(FIELD_NAME),
+                            sha256Hex(SIGNATURE));
+        }
+
+        /** Verifies that every heap dump file is anonymized with its own secret key. */
+        @Test
+        @DisplayName("Same class name in two files is anonymized differently at MAXIMUM level")
+        void shouldAnonymizeSameNameDifferentlyWhenTwoFilesAreProcessed() throws Exception {
+            // Given
+            final Path secondInputFile = inputFile.resolveSibling("input2.hprof");
+            Files.copy(inputFile, secondInputFile);
+            when(paramsMixinMock.getHeapDumpFiles()).thenReturn(List.of(inputFile.toFile(), secondInputFile.toFile()));
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
+
+            // When
+            final int exitCode = app.call();
+
+            // Then
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+            final List<String> anonymizedClassNames = new ArrayList<>();
+            try (Stream<Path> files = Files.list(destinationDir)) {
+                for (final Path outputFile : files.toList()) {
+                    final Matcher matcher = Pattern.compile("class_" + HASH_REGEX)
+                            .matcher(new String(Files.readAllBytes(outputFile), StandardCharsets.ISO_8859_1));
+                    assertThat(matcher.find()).isTrue();
+                    anonymizedClassNames.add(matcher.group());
+                }
+            }
+            assertThat(anonymizedClassNames).hasSize(2).doesNotHaveDuplicates();
         }
 
         @Test
@@ -293,8 +328,13 @@ class JHeapAnonymizerApplicationTest {
             final String output = new String(readSingleOutputFile(), StandardCharsets.ISO_8859_1);
             assertThat(output)
                     .contains("java/lang/Object", "java/lang/Class", "java/lang/ClassLoader", "[I", "[Ljava/lang/Object;")
-                    .contains("[Lclass_" + sha256Hex(CLASS_NAME) + ";")
-                    .doesNotContain(CLASS_NAME);
+                    .containsPattern("\\[Lclass_" + HASH_REGEX + ";")
+                    .doesNotContain(CLASS_NAME, sha256Hex(CLASS_NAME));
+
+            // The array element class name must be anonymized exactly like the class itself.
+            final Matcher classMatcher = Pattern.compile("(?<!\\[L)class_(" + HASH_REGEX + ")").matcher(output);
+            assertThat(classMatcher.find()).isTrue();
+            assertThat(output).contains("[Lclass_" + classMatcher.group(1) + ";");
         }
 
         @ParameterizedTest
@@ -343,14 +383,18 @@ class JHeapAnonymizerApplicationTest {
             assertThat(exitCode).isEqualTo(0);
             assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
 
-            // Each progress bar is completed by reactivating the cursor followed by a line break.
+            // The pre-scan progress is printed between the two phase headlines, the processing progress afterwards.
             final String output = outBuffer.toString();
-            final String afterPrescanStart = output.substring(output.indexOf("Pre-scanning heap dump"));
-            final String[] progressBars = afterPrescanStart.split("\u001B\\[\\?25h\n");
-            assertThat(progressBars).hasSizeGreaterThanOrEqualTo(3); // Pre-scan, processing, remaining output
+            final int prescanStart = output.indexOf("Pre-scanning heap dump");
+            final int processingStart = output.indexOf("Anonymizing heap dump...");
+            final int processingEnd = output.indexOf("Finished processing heap dump file");
+            assertThat(prescanStart).isNotNegative().isLessThan(processingStart);
+            assertThat(processingStart).isLessThan(processingEnd);
 
-            for (final String progressBar : List.of(progressBars[0], progressBars[1])) {
-                final List<Integer> percentages = progressPercentages(progressBar);
+            for (final String progressOutput : List.of(
+                    output.substring(prescanStart, processingStart),
+                    output.substring(processingStart, processingEnd))) {
+                final List<Integer> percentages = progressPercentages(progressOutput);
                 assertThat(percentages)
                         .isNotEmpty()
                         .allSatisfy(percentage -> assertThat(percentage).isBetween(0, 100))
@@ -362,20 +406,42 @@ class JHeapAnonymizerApplicationTest {
             assertThat(output).contains(String.format("of %d byte(s) were anonymized", Files.size(inputFile)));
         }
 
+        /**
+         * Without a terminal, the progress is printed as plain lines in 10 % steps, each step at most once.
+         */
         @Test
-        void shouldThrottleProgressBarUpdatesButAlwaysShowFinalState() throws Exception {
-            // The test dump has 8 top-level records. Unthrottled, each of them redraws the progress bar; throttled,
-            // only the first update and the final state are drawn while the whole run takes less than a second.
+        @DisplayName("Prints each 10 % step at most once when output is not a terminal")
+        void shouldPrintEachTenPercentStepAtMostOnceWhenOutputIsNotATerminal() throws Exception {
+            // Given
             when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
 
-            final long start = System.nanoTime();
+            // When
             final int exitCode = app.call();
-            final long elapsedSeconds = (System.nanoTime() - start) / 1_000_000_000L;
 
+            // Then
             assertThat(exitCode).isEqualTo(0);
             final List<Integer> percentages = progressPercentages();
-            assertThat(percentages).hasSizeBetween(2, 2 + (int) elapsedSeconds);
-            assertThat(percentages.get(percentages.size() - 1)).isEqualTo(100);
+            assertThat(percentages)
+                    .doesNotHaveDuplicates()
+                    .allSatisfy(percentage -> assertThat(percentage % 10).isZero())
+                    .last().isEqualTo(100);
+        }
+
+        /**
+         * Redirected output (files, pipes) must not be cluttered with carriage returns or ANSI escape sequences.
+         */
+        @Test
+        @DisplayName("Writes no escape sequences or carriage returns when output is not a terminal")
+        void shouldWriteNoEscapeSequencesWhenOutputIsNotATerminal() throws Exception {
+            // Given
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
+
+            // When
+            final int exitCode = app.call();
+
+            // Then
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(outBuffer.toString()).doesNotContain("\u001B", "\r");
         }
 
         @Test
