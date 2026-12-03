@@ -55,7 +55,6 @@ import picocli.CommandLine.Option;
 public final class JHeapAnonymizerApplication implements Callable<Integer>
 {
 	private static final SimpleDateFormat DATE_FORMATTER = new SimpleDateFormat("yyyyMMdd-HHmmss");
-	private static final int BUFFER_SIZE = 10 * 1024 * 1024; // 10 MiB
 
 	@Mixin
     private OutputMixin io;
@@ -156,6 +155,10 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 		logger.info();
 		logger.info("\t\t\t\tIf this option is omitted, STANDARD is used by default.");
 		logger.info();
+		logger.info("  -b, --buffer-size=SIZE\tOPTIONAL. Sets the size of the read and write buffers in megabytes (MB).");
+		logger.info("\t\t\t\tValid values are whole numbers from 1 to 2047. If this option is omitted,");
+		logger.info("\t\t\t\t10 MB is used by default.");
+		logger.info();
 		logger.info("  -d, --destination=PATH\tOPTIONAL. Specifies the directory where anonymized heap dump files will");
 		logger.info("\t\t\t\tbe stored. If this option is omitted, a subdirectory is created in the");
 		logger.info("\t\t\t\tsystem's temporary directory by default, and the heap dump files are");
@@ -206,21 +209,24 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 
     	final String dateStamp = DATE_FORMATTER.format(new Date());
     	final AnonymizationLevel anonymizationLevel = params.getAnonymizationLevel();
+    	final int bufferSize = params.getBufferSizeInBytes();
     	
-    	int inHprofCntr = 0;
+    	int processedFilesCntr = 0;
+		int processedHeapDumpsCntr = 0;
+		int failedFilesCntr = 0;
     	
     	for(final File inHprofFile : params.getHeapDumpFiles()) {
+
+			processedFilesCntr++;
     		
-    		inHprofCntr++;
-    		
-    		logger.info("Processing file %d of %d...", inHprofCntr, params.getHeapDumpFiles().size());
+    		logger.info("Processing file %d of %d...", processedFilesCntr, params.getHeapDumpFiles().size());
     		logger.info();
     		
     		final String outHprofFileName = "anonymized_" + dateStamp + "_" + anonymizationLevel.name() + "_" + inHprofFile.getName();
 	    	final File outHprofFile = new File(params.getDestinationPath().toFile(), outHprofFileName);
 	
-	    	try(final HprofInputStream inStream = objFactory.createHprofInputStream(inHprofFile, BUFFER_SIZE);
-	    		final HprofOutputStream outStream = objFactory.createHprofOutputStream(outHprofFile, BUFFER_SIZE, inStream)) {
+	    	try(final HprofInputStream inStream = objFactory.createHprofInputStream(inHprofFile, bufferSize);
+	    		final HprofOutputStream outStream = objFactory.createHprofOutputStream(outHprofFile, bufferSize, inStream)) {
 	
 	    		final long startTime = System.currentTimeMillis();
 	    		final long inHprofFileSize = inHprofFile.length();
@@ -253,7 +259,9 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	    		final long bytesReadInTotal = inStream.getBytesReadInTotal();
 	    		final long bytesAnonymizedInTotal = processor.getTotalBytesAnonymized();
 	    		final byte anonymizedPercentage = BigDecimal.valueOf(((double) bytesAnonymizedInTotal / (double) bytesReadInTotal) * 100).setScale(0, RoundingMode.HALF_UP).byteValue();
-	    		
+
+				processedHeapDumpsCntr++;
+
 	    		logger.info();
 	    		logger.info("Finished processing heap dump file after %s.", formatDuration(elapsedTime));
 	    		logger.info("%d record(s) processed, %d of %d byte(s) were anonymized [%s %%].", 
@@ -261,12 +269,15 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	    		logger.info();
 	    	}
 	    	catch(Exception e) {
-	    		logger.error("Failed to process heap dump file: " + e.getMessage());
-	    		e.printStackTrace(io.err());
+				failedFilesCntr++;
+				logger.error(inHprofFile.getAbsolutePath());
+	    		logger.error("Failed to process file: " + e.getMessage());
+				logger.error();
 	    	}
     	}
     	
-    	logger.info("%d heap dump(s) processed in total.", inHprofCntr);
+    	logger.info("%d file(s) processed in total: %d successful, %d failed.", processedFilesCntr,
+				processedHeapDumpsCntr, failedFilesCntr);
     	logger.info();
     }
 

@@ -125,7 +125,7 @@ class HprofInputStreamTest {
 
             assertThatThrownBy(() -> createStream(header))
                     .isInstanceOf(IOException.class)
-                    .hasMessage("File is not a valid Java HPROF heapdump file");
+                    .hasMessage("File is not a valid Java HPROF heap dump file");
         }
 
         @Test

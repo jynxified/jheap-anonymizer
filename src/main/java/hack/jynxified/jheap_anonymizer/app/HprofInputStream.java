@@ -45,7 +45,7 @@ public class HprofInputStream implements AutoCloseable {
         // only the first 50 bytes are checked to prevent buffer overflows.
         fileId = readString(50);
         if (!fileId.startsWith(HPROF_FILE_ID)) {
-            throw new IOException("File is not a valid Java HPROF heapdump file");
+            throw new IOException("File is not a valid Java HPROF heap dump file");
         }
 
         // Determine byte size of object references (4 bytes on 32-bit or compressed OOPs; 8 bytes on 64-bit).

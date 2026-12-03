@@ -65,6 +65,7 @@ class JHeapAnonymizerApplicationTest {
 
         when(paramsMixinMock.isVerboseMode()).thenReturn(false);
         when(paramsMixinMock.isUltraVerboseMode()).thenReturn(false);
+        when(paramsMixinMock.getBufferSizeInBytes()).thenReturn(1024 * 1024);
 
         setField(app, "io", ioMock);
         setField(app, "params", paramsMixinMock);
@@ -124,6 +125,8 @@ class JHeapAnonymizerApplicationTest {
             assertThat(exitCode).isEqualTo(0);
             assertThat(outBuffer.toString())
                     .contains("Usage: jheap-anonymizer")
+                    .contains("-b, --buffer-size=SIZE")
+                    .contains("10 MB is used by default.")
                     .contains("Licensed under");
         }
 
@@ -143,7 +146,7 @@ class JHeapAnonymizerApplicationTest {
             assertThat(createdTempDir).exists().isDirectory();
             Files.deleteIfExists(createdTempDir);
 
-            assertThat(outBuffer.toString()).contains("0 heap dump(s) processed in total.");
+            assertThat(outBuffer.toString()).contains("0 file(s) processed in total: 0 successful, 0 failed.");
         }
 
         @Test
@@ -161,7 +164,8 @@ class JHeapAnonymizerApplicationTest {
             final int exitCode = app.call();
 
             assertThat(exitCode).isEqualTo(0);
-            assertThat(outBuffer.toString()).contains("1 heap dump(s) processed in total.");
+            assertThat(outBuffer.toString()).contains("1 file(s) processed in total: 1 successful, 0 failed.");
+            verify(paramsMixinMock).getBufferSizeInBytes();
 
             try (var files = Files.list(destinationDir)) {
                 assertThat(files)
@@ -254,7 +258,7 @@ class JHeapAnonymizerApplicationTest {
             final int exitCode = app.call();
 
             assertThat(exitCode).isEqualTo(0);
-            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process file");
             assertThat(outBuffer.toString()).contains("Pre-scanning heap dump to classify identifiers...");
 
             final String output = new String(readSingleOutputFile(), StandardCharsets.ISO_8859_1);
@@ -285,7 +289,7 @@ class JHeapAnonymizerApplicationTest {
 
             // Then
             assertThat(exitCode).isEqualTo(0);
-            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process file");
             final List<String> anonymizedClassNames = new ArrayList<>();
             try (Stream<Path> files = Files.list(destinationDir)) {
                 for (final Path outputFile : files.toList()) {
@@ -323,7 +327,7 @@ class JHeapAnonymizerApplicationTest {
             final int exitCode = app.call();
 
             assertThat(exitCode).isEqualTo(0);
-            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process file");
 
             final String output = new String(readSingleOutputFile(), StandardCharsets.ISO_8859_1);
             assertThat(output)
@@ -345,7 +349,7 @@ class JHeapAnonymizerApplicationTest {
             final int exitCode = app.call();
 
             assertThat(exitCode).isEqualTo(0);
-            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process file");
             assertThat(outBuffer.toString()).doesNotContain("Pre-scanning");
 
             final String output = new String(readSingleOutputFile(), StandardCharsets.ISO_8859_1);
@@ -363,7 +367,7 @@ class JHeapAnonymizerApplicationTest {
             final int exitCode = app.call();
 
             assertThat(exitCode).isEqualTo(0);
-            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process file");
 
             final List<Integer> percentages = progressPercentages();
             assertThat(percentages)
@@ -381,7 +385,7 @@ class JHeapAnonymizerApplicationTest {
             final int exitCode = app.call();
 
             assertThat(exitCode).isEqualTo(0);
-            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process file");
 
             // The pre-scan progress is printed between the two phase headlines, the processing progress afterwards.
             final String output = outBuffer.toString();
@@ -452,7 +456,7 @@ class JHeapAnonymizerApplicationTest {
             final int exitCode = app.call();
 
             assertThat(exitCode).isEqualTo(0);
-            assertThat(errBuffer.toString()).doesNotContain("Failed to process heap dump file");
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process file");
             assertThat(progressPercentages()).isEmpty();
         }
 
@@ -580,8 +584,8 @@ class JHeapAnonymizerApplicationTest {
 
             assertThat(exitCode).isEqualTo(0);
             assertThat(errBuffer.toString())
-                    .contains("Failed to process heap dump file")
-                    .contains("not a valid Java HPROF heapdump file");
+                    .contains("Failed to process file")
+                    .contains("not a valid Java HPROF heap dump file");
         }
     }
 }

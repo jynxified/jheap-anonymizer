@@ -9,9 +9,13 @@ import java.nio.file.Paths;
 import java.util.List;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -19,6 +23,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import hack.jynxified.jheap_anonymizer.app.AnonymizationLevel;
 import picocli.CommandLine;
 import picocli.CommandLine.Model.CommandSpec;
+import picocli.CommandLine.ParameterException;
 
 @ExtendWith(MockitoExtension.class)
 class ParamsMixinTest {
@@ -125,6 +130,67 @@ class ParamsMixinTest {
         }
     }
 
+    /**
+     * Tests of the {@code -b|--buffer-size} option: default value, accepted range and rejected values.
+     */
+    @Nested
+    class BufferSizeOptionTests {
+
+        private static final int BYTES_PER_MEGABYTE = 1024 * 1024;
+
+        private CommandLine commandLine;
+
+        /** Creates a fresh command line parser for each test. */
+        @BeforeEach
+        void setUp() {
+            commandLine = new CommandLine(new ParamsMixin());
+        }
+
+        /** Verifies that 10 MB are used when the option is omitted. */
+        @Test
+        @DisplayName("Buffer size defaults to 10 MB when the option is omitted")
+        void shouldUseTenMegabytesWhenBufferSizeOptionIsOmitted() {
+            // Given / When
+            commandLine.parseArgs("dump.hprof");
+
+            // Then
+            final ParamsMixin parsedMixin = commandLine.getCommand();
+            assertThat(parsedMixin.getBufferSizeInBytes()).isEqualTo(10 * BYTES_PER_MEGABYTE);
+        }
+
+        /** Verifies that valid values, including both boundaries, are converted into bytes via short and long option. */
+        @ParameterizedTest(name = "{0} {1}")
+        @CsvSource({
+                "-b,            1",
+                "--buffer-size, 1",
+                "-b,            64",
+                "--buffer-size, 512",
+                "-b,            2047",
+                "--buffer-size, 2047"
+        })
+        @DisplayName("Valid buffer sizes are accepted and converted into bytes")
+        void shouldConvertBufferSizeIntoBytesWhenValueIsWithinRange(final String option, final int megabytes) {
+            // Given / When
+            commandLine.parseArgs(option, String.valueOf(megabytes), "dump.hprof");
+
+            // Then
+            final ParamsMixin parsedMixin = commandLine.getCommand();
+            assertThat(parsedMixin.getBufferSizeInBytes()).isEqualTo(megabytes * BYTES_PER_MEGABYTE);
+        }
+
+        /** Verifies that values outside the range or not being whole numbers are rejected with a helpful message. */
+        @ParameterizedTest(name = "\"{0}\"")
+        @ValueSource(strings = { "0", "-1", "2048", "2147483647", "2147483648", "abc", "1.5", "" })
+        @DisplayName("Invalid buffer sizes are rejected")
+        void shouldRejectBufferSizeWhenValueIsInvalid(final String value) {
+            // Given / When / Then
+            assertThatThrownBy(() -> commandLine.parseArgs("--buffer-size", value, "dump.hprof"))
+                    .isInstanceOf(ParameterException.class)
+                    .hasMessageContaining("'" + value + "' is not a valid buffer size")
+                    .hasMessageContaining("from 1 to 2047");
+        }
+    }
+
     @Nested
     class ToStringTests {
 
@@ -141,6 +207,7 @@ class ParamsMixinTest {
                     .startsWith("ParamsMixin [")
                     .contains("mixee=" + mixeeMock)
                     .contains("anonymizationLevel=null")
+                    .contains("bufferSizeInMegabytes=0")
                     .contains("destinationPath=" + testPath)
                     .contains("verboseMode=false")
                     .contains("ultraVerboseMode=false")
