@@ -40,6 +40,10 @@ public class ParamsMixin {
 	@Option(names = {"-b", "--buffer-size"}, defaultValue = "10", converter = BufferSizeConverter.class)
 	private int bufferSizeInMegabytes;
 
+	/** Whether anonymized heap dumps are written directly into ZIP files, set via {@code -c|--compress}. */
+	@Option(names = {"-c", "--compress"}, defaultValue = "false")
+	private boolean compressionEnabled;
+
 	@Option(names = {"-d", "--destination"})
 	private Path destinationPath;
 	
@@ -65,6 +69,15 @@ public class ParamsMixin {
 		return bufferSizeInMegabytes * BYTES_PER_MEGABYTE;
 	}
 
+	/**
+	 * Returns whether anonymized heap dumps are written directly into ZIP files instead of plain HPROF files.
+	 *
+	 * @return {@code true} if {@code -c|--compress} is set, otherwise {@code false}.
+	 */
+	public boolean isCompressionEnabled() {
+		return compressionEnabled;
+	}
+
 	public Path getDestinationPath() {
 		return destinationPath;
 	}
@@ -88,7 +101,7 @@ public class ParamsMixin {
 	@Override
 	public String toString() {
 		return "ParamsMixin [mixee=" + mixee + ", anonymizationLevel=" + anonymizationLevel + ", bufferSizeInMegabytes="
-				+ bufferSizeInMegabytes + ", destinationPath=" + destinationPath + ", verboseMode=" + verboseMode
+				+ bufferSizeInMegabytes + ", compressionEnabled=" + compressionEnabled + ", destinationPath=" + destinationPath + ", verboseMode=" + verboseMode
 				+ ", ultraVerboseMode=" + ultraVerboseMode + ", heapDumpFiles=" + heapDumpFiles + "]";
 	}
 

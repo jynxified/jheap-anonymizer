@@ -8,9 +8,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.text.SimpleDateFormat;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Callable;
+import java.util.function.Function;
 
 import hack.jynxified.jheap_anonymizer.cli.Logger;
 import hack.jynxified.jheap_anonymizer.cli.OutputMixin;
@@ -56,6 +59,12 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 {
 	private static final SimpleDateFormat DATE_FORMATTER = new SimpleDateFormat("yyyyMMdd-HHmmss");
 
+	/** The environment variable holding the password for encrypting ZIP files created with {@code -c|--compress}. */
+	static final String ZIP_PASSWORD_ENVIRONMENT_VARIABLE = "JHEAP_ANONYMIZER_ZIP_PASSWORD";
+
+	/** The file name extension appended to the destination file when compression is enabled. */
+	private static final String ZIP_FILE_EXTENSION = ".zip";
+
 	@Mixin
     private OutputMixin io;
 
@@ -67,6 +76,9 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	
 	private ObjectFactory objFactory = null;
 	private Logger logger = null;
+
+	/** Looks up environment variables by name; replaceable in tests. */
+	Function<String, String> environment = System::getenv;
 
 	/**
 	 * Handles a single record during a pass over a heap dump.
@@ -158,6 +170,12 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 		logger.info("\t\t\t\tValid values are whole numbers from 1 to 2047. If this option is omitted,");
 		logger.info("\t\t\t\t10 MB is used by default.");
 		logger.info();
+		logger.info("  -c, --compress\t\tOPTIONAL. Writes each anonymized heap dump directly into a ZIP file (Deflate)");
+		logger.info("\t\t\t\tinstead of a plain HPROF file. If the environment variable");
+		logger.info("\t\t\t\t" + ZIP_PASSWORD_ENVIRONMENT_VARIABLE + " is set and not empty, the ZIP file is");
+		logger.info("\t\t\t\tencrypted with AES-256 using its value as password; otherwise it is not");
+		logger.info("\t\t\t\tencrypted.");
+		logger.info();
 		logger.info("  -d, --destination=PATH\tOPTIONAL. Specifies the directory where anonymized heap dump files will");
 		logger.info("\t\t\t\tbe stored. If this option is omitted, a subdirectory is created in the");
 		logger.info("\t\t\t\tsystem's temporary directory by default, and the heap dump files are");
@@ -202,79 +220,107 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	}
 	
 	/**
-	 * Processes all provided heap dump files and anonymizes them according to the specified anonymization level.
+	 * Processes all provided heap dump files. If compression is enabled, the ZIP password is read once from the
+	 * environment beforehand and wiped from memory afterwards.
 	 */
-    private void processHeapDumps() {
+	private void processHeapDumps() {
+
+		final char[] zipPassword = params.isCompressionEnabled() ? readZipPassword() : null;
+		try {
+			processHeapDumps(zipPassword);
+		}
+		finally {
+			if( zipPassword != null ) {
+				Arrays.fill(zipPassword, '\0');
+			}
+		}
+	}
+
+	/**
+	 * Processes all provided heap dump files and anonymizes them according to the specified anonymization level.
+	 *
+	 * @param zipPassword The password for AES-256 encryption of ZIP files, or {@code null} for no encryption.
+	 */
+    private void processHeapDumps(final char[] zipPassword) {
 
     	final String dateStamp = DATE_FORMATTER.format(new Date());
     	final AnonymizationLevel anonymizationLevel = params.getAnonymizationLevel();
     	final int bufferSize = params.getBufferSizeInBytes();
-    	
+    	final boolean compressionEnabled = params.isCompressionEnabled();
+
     	int processedFilesCntr = 0;
 		int processedHeapDumpsCntr = 0;
 		int failedFilesCntr = 0;
-    	
-    	for(final File inHprofFile : params.getHeapDumpFiles()) {
 
-			processedFilesCntr++;
-    		
-    		logger.info("Processing file %d of %d...", processedFilesCntr, params.getHeapDumpFiles().size());
-    		logger.info();
-    		
-    		final String outHprofFileName = "anonymized_" + dateStamp + "_" + anonymizationLevel.name() + "_" + inHprofFile.getName();
-	    	final File outHprofFile = new File(params.getDestinationPath().toFile(), outHprofFileName);
-	
-	    	try(final HprofInputStream inStream = objFactory.createHprofInputStream(inHprofFile, bufferSize);
-	    		final HprofOutputStream outStream = objFactory.createHprofOutputStream(outHprofFile, bufferSize, inStream)) {
-	
-	    		final long startTime = System.currentTimeMillis();
-	    		final long inHprofFileSize = inHprofFile.length();
+		final List<File> heapDumpFiles = params.getHeapDumpFiles();
+		if(heapDumpFiles != null && !heapDumpFiles.isEmpty()) {
 
-	    		logger.info("Input file          : %s", inHprofFile.getAbsolutePath());
-	    		logger.info("Input file ID       : %s", inStream.getFileId());
-	    		logger.info("Input file size     : %s", formatFileSize(inHprofFileSize));
-	    		logger.info("Destination file    : %s", outHprofFile.getAbsolutePath());
-	    		logger.info("Anonymization level : %s", anonymizationLevel.name());
-	    		logger.info();
-	
-	    		// Process all records of the heap dump.
-	    		final AnonymizerRecordProcessor processor = objFactory.createAnonymizerRecordProcessor(inStream, outStream);
+			for (final File inHprofFile : heapDumpFiles) {
 
-	    		// UTF-8 names are only anonymized starting at MAXIMUM level; only then is the identifier classification
-	    		// needed. It requires an additional pass over the whole file, since the UTF-8 string table precedes the
-	    		// records referencing it. Afterwards, the same stream is reset for the regular pass.
-	    		if (anonymizationLevel.isAtLeast(AnonymizationLevel.MAXIMUM)) {
+				processedFilesCntr++;
 
-	    			logger.info("Pre-scanning to classify identifiers...");
-	    			processAllRecords(inStream, inHprofFileSize, processor::prescanDumpRecord);
-	    			inStream.clear();
-	    		}
+				logger.info("Processing file %d of %d...", processedFilesCntr, heapDumpFiles.size());
+				logger.info();
 
-				logger.info("Anonymizing...");
-	    		final long recordCntr = processAllRecords(inStream, inHprofFileSize, processor::processDumpRecord);
-	    		
-	    		// Print status information on processed file.
-	    		final long elapsedTime = System.currentTimeMillis() - startTime;
-	    		final long bytesReadInTotal = inStream.getBytesReadInTotal();
-	    		final long bytesAnonymizedInTotal = processor.getTotalBytesAnonymized();
-	    		final byte anonymizedPercentage = BigDecimal.valueOf(((double) bytesAnonymizedInTotal / (double) bytesReadInTotal) * 100).setScale(0, RoundingMode.HALF_UP).byteValue();
+				final String outHprofFileName = "anonymized_" + dateStamp + "_" + anonymizationLevel.name() + "_" + inHprofFile.getName();
+				final String outFileName = compressionEnabled ? outHprofFileName + ZIP_FILE_EXTENSION : outHprofFileName;
+				final File outHprofFile = new File(params.getDestinationPath().toFile(), outFileName);
 
-				processedHeapDumpsCntr++;
+				try (final HprofInputStream inStream = objFactory.createHprofInputStream(inHprofFile, bufferSize);
+					 final HprofOutputStream outStream = createOutputStream(outHprofFile, outHprofFileName, bufferSize, inStream, zipPassword)) {
 
-	    		logger.info();
-	    		logger.info("Finished processing heap dump file after %s.", formatDuration(elapsedTime));
-	    		logger.info("%d record(s) processed, %d of %d byte(s) were anonymized [%s %%].", 
-	    				recordCntr, bytesAnonymizedInTotal, bytesReadInTotal, anonymizedPercentage);
-	    		logger.info();
-	    	}
-	    	catch(Exception e) {
-				failedFilesCntr++;
-				logger.error("# ERROR: %s", inHprofFile.getAbsolutePath());
-	    		logger.error("# Failed to process file: " + e.getMessage());
-				deleteIncompleteOutputFile(outHprofFile);
-				logger.error();
-	    	}
-    	}
+					final long startTime = System.currentTimeMillis();
+					final long inHprofFileSize = inHprofFile.length();
+
+					logger.info("Input file          : %s", inHprofFile.getAbsolutePath());
+					logger.info("Input file ID       : %s", inStream.getFileId());
+					logger.info("Input file size     : %s", formatFileSize(inHprofFileSize));
+					logger.info("Destination file    : %s", outHprofFile.getAbsolutePath());
+					logger.info("Anonymization level : %s", anonymizationLevel.name());
+					logger.info("Compression         : %s", describeCompression(compressionEnabled, zipPassword));
+					logger.info();
+
+					// Process all records of the heap dump.
+					final AnonymizerRecordProcessor processor = objFactory.createAnonymizerRecordProcessor(inStream, outStream);
+
+					// UTF-8 names are only anonymized starting at MAXIMUM level; only then is the identifier classification
+					// needed. It requires an additional pass over the whole file, since the UTF-8 string table precedes the
+					// records referencing it. Afterwards, the same stream is reset for the regular pass.
+					if (anonymizationLevel.isAtLeast(AnonymizationLevel.MAXIMUM)) {
+
+						logger.info("Pre-scanning to classify identifiers...");
+						processAllRecords(inStream, inHprofFileSize, processor::prescanDumpRecord);
+						inStream.clear();
+					}
+
+					logger.info("Anonymizing...");
+					final long recordCntr = processAllRecords(inStream, inHprofFileSize, processor::processDumpRecord);
+
+					// Print status information on processed file.
+					final long elapsedTime = System.currentTimeMillis() - startTime;
+					final long bytesReadInTotal = inStream.getBytesReadInTotal();
+					final long bytesAnonymizedInTotal = processor.getTotalBytesAnonymized();
+					final byte anonymizedPercentage = BigDecimal.valueOf(((double) bytesAnonymizedInTotal / (double) bytesReadInTotal) * 100).setScale(0, RoundingMode.HALF_UP).byteValue();
+
+					processedHeapDumpsCntr++;
+
+					logger.info();
+					logger.info("Finished processing heap dump file after %s.", formatDuration(elapsedTime));
+					logger.info("%d record(s) processed, %d of %d byte(s) were anonymized [%s %%].",
+							recordCntr, bytesAnonymizedInTotal, bytesReadInTotal, anonymizedPercentage);
+					logger.info();
+				} catch (Exception e) {
+					failedFilesCntr++;
+					logger.error("# ERROR: %s", inHprofFile.getAbsolutePath());
+					logger.error("# Failed to process file: " + e.getMessage());
+					deleteIncompleteOutputFile(outHprofFile);
+					logger.error();
+				}
+			}
+		} else {
+			logger.info("No input files specified.");
+			logger.info();
+		}
 
 		logger.info("----------------------------------------------------------------------------------");
     	logger.info(" %d file(s) processed in total: %d successful, %d failed.", processedFilesCntr,
@@ -282,6 +328,54 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 		logger.info("----------------------------------------------------------------------------------");
     	logger.info();
     }
+
+	/**
+	 * Reads the ZIP password from the environment variable {@value #ZIP_PASSWORD_ENVIRONMENT_VARIABLE}.
+	 *
+	 * @return The password, or {@code null} if the variable is not set or empty, which disables encryption.
+	 */
+	private char[] readZipPassword()
+	{
+		final String password = environment.apply(ZIP_PASSWORD_ENVIRONMENT_VARIABLE);
+		return (password == null || password.isEmpty()) ? null : password.toCharArray();
+	}
+
+	/**
+	 * Creates the output stream for an anonymized heap dump: a plain HPROF file or, if compression is enabled, a ZIP
+	 * file containing the heap dump as its single entry.
+	 *
+	 * @param outFile The destination file.
+	 * @param entryName The name of the heap dump entry inside the ZIP file; only used if compression is enabled.
+	 * @param bufferSize The size of the write buffer in bytes.
+	 * @param inStream The heap dump being anonymized.
+	 * @param zipPassword The password for AES-256 encryption of the ZIP file, or {@code null} for no encryption.
+	 * @return A new heap dump output stream; the caller is responsible for closing it.
+	 * @throws IOException If the destination file cannot be created or written to.
+	 */
+	private HprofOutputStream createOutputStream(final File outFile, final String entryName, final int bufferSize,
+			final HprofInputStream inStream, final char[] zipPassword) throws IOException
+	{
+		if( params.isCompressionEnabled() ) {
+			return objFactory.createCompressedHprofOutputStream(outFile, entryName, bufferSize, inStream, zipPassword);
+		}
+		return objFactory.createHprofOutputStream(outFile, bufferSize, inStream);
+	}
+
+	/**
+	 * Describes the compression and encryption of the destination file for the status output. Never reveals the
+	 * password.
+	 *
+	 * @param compressionEnabled Whether the heap dump is written into a ZIP file.
+	 * @param zipPassword The password for AES-256 encryption, or {@code null} for no encryption.
+	 * @return A short human-readable description.
+	 */
+	private static String describeCompression(final boolean compressionEnabled, final char[] zipPassword)
+	{
+		if( !compressionEnabled ) {
+			return "none";
+		}
+		return zipPassword != null ? "ZIP (AES-256 encrypted)" : "ZIP (not encrypted)";
+	}
 
 	/**
 	 * Deletes the destination file of a heap dump whose processing has failed, so that no incomplete or corrupt

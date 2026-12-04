@@ -6,6 +6,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.io.File;
+import java.io.InputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.lang.reflect.Field;
@@ -17,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -30,6 +32,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -38,6 +41,10 @@ import org.mockito.quality.Strictness;
 
 import hack.jynxified.jheap_anonymizer.cli.OutputMixin;
 import hack.jynxified.jheap_anonymizer.cli.ParamsMixin;
+import net.lingala.zip4j.ZipFile;
+import net.lingala.zip4j.model.FileHeader;
+import net.lingala.zip4j.model.enums.AesKeyStrength;
+import net.lingala.zip4j.model.enums.EncryptionMethod;
 
 @ExtendWith(MockitoExtension.class)
 @MockitoSettings(strictness = Strictness.LENIENT)
@@ -126,6 +133,8 @@ class JHeapAnonymizerApplicationTest {
             assertThat(outBuffer.toString())
                     .contains("Usage: jheap-anonymizer")
                     .contains("-b, --buffer-size=SIZE")
+                    .contains("-c, --compress")
+                    .contains(JHeapAnonymizerApplication.ZIP_PASSWORD_ENVIRONMENT_VARIABLE)
                     .contains("10 MB is used by default.")
                     .contains("Licensed under");
         }
@@ -341,6 +350,118 @@ class JHeapAnonymizerApplicationTest {
             assertThat(output).contains("[Lclass_" + classMatcher.group(1) + ";");
         }
 
+        /**
+         * Returns the single file in the destination directory.
+         *
+         * @return The only output file.
+         */
+        private Path singleOutputFile() throws Exception {
+            try (Stream<Path> files = Files.list(destinationDir)) {
+                final List<Path> outputFiles = files.toList();
+                assertThat(outputFiles).hasSize(1);
+                return outputFiles.get(0);
+            }
+        }
+
+        /**
+         * Reads the single entry of the given ZIP file.
+         *
+         * @param zipPath The ZIP file.
+         * @param password The password, or {@code null} if the ZIP file is not encrypted.
+         * @return The header of the single entry and its content.
+         */
+        private Map.Entry<FileHeader, byte[]> readSingleZipEntry(final Path zipPath, final char[] password) throws Exception {
+            try (ZipFile zip = new ZipFile(zipPath.toFile(), password)) {
+                final List<FileHeader> headers = zip.getFileHeaders();
+                assertThat(headers).hasSize(1);
+                try (InputStream in = zip.getInputStream(headers.get(0))) {
+                    return Map.entry(headers.get(0), in.readAllBytes());
+                }
+            }
+        }
+
+        @ParameterizedTest
+        @NullAndEmptySource
+        @DisplayName("Writes an unencrypted ZIP file when compression is enabled and the password variable is unset or empty")
+        void shouldWriteUnencryptedZipFileWhenCompressionIsEnabledAndPasswordIsMissing(final String password) throws Exception {
+            // Given
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+            when(paramsMixinMock.isCompressionEnabled()).thenReturn(true);
+            app.environment = name -> password;
+
+            // When
+            final int exitCode = app.call();
+
+            // Then
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(outBuffer.toString()).contains("Compression         : ZIP (not encrypted)");
+            final Path zipPath = singleOutputFile();
+            assertThat(zipPath.getFileName().toString()).startsWith("anonymized_").endsWith("_STANDARD_input.hprof.zip");
+
+            final Map.Entry<FileHeader, byte[]> entry = readSingleZipEntry(zipPath, null);
+            assertThat(entry.getKey().isEncrypted()).isFalse();
+            assertThat(entry.getKey().getFileName()).isEqualTo(zipPath.getFileName().toString().replaceFirst("\\.zip$", ""));
+            assertThat(new String(entry.getValue(), StandardCharsets.ISO_8859_1)).startsWith("JAVA PROFILE").contains(CLASS_NAME);
+        }
+
+        @Test
+        @DisplayName("Writes an AES-256 encrypted ZIP file when compression is enabled and the password variable is set")
+        void shouldWriteEncryptedZipFileWhenCompressionIsEnabledAndPasswordIsSet() throws Exception {
+            // Given
+            final String password = "test-password";
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+            when(paramsMixinMock.isCompressionEnabled()).thenReturn(true);
+            app.environment = name -> JHeapAnonymizerApplication.ZIP_PASSWORD_ENVIRONMENT_VARIABLE.equals(name) ? password : null;
+
+            // When
+            final int exitCode = app.call();
+
+            // Then
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(outBuffer.toString()).contains("Compression         : ZIP (AES-256 encrypted)").doesNotContain(password);
+            final Map.Entry<FileHeader, byte[]> entry = readSingleZipEntry(singleOutputFile(), password.toCharArray());
+            assertThat(entry.getKey().isEncrypted()).isTrue();
+            assertThat(entry.getKey().getEncryptionMethod()).isEqualTo(EncryptionMethod.AES);
+            assertThat(entry.getKey().getAesExtraDataRecord().getAesKeyStrength()).isEqualTo(AesKeyStrength.KEY_STRENGTH_256);
+            assertThat(new String(entry.getValue(), StandardCharsets.ISO_8859_1)).startsWith("JAVA PROFILE");
+        }
+
+        @Test
+        @DisplayName("Ignores the password variable and writes a plain HPROF file when compression is disabled")
+        void shouldWritePlainHprofFileWhenCompressionIsDisabledAndPasswordIsSet() throws Exception {
+            // Given
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+            when(paramsMixinMock.isCompressionEnabled()).thenReturn(false);
+            app.environment = name -> "test-password";
+
+            // When
+            final int exitCode = app.call();
+
+            // Then
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(outBuffer.toString()).contains("Compression         : none");
+            assertThat(singleOutputFile().getFileName().toString()).endsWith("_input.hprof");
+            assertThat(new String(readSingleOutputFile(), StandardCharsets.ISO_8859_1)).startsWith("JAVA PROFILE");
+        }
+
+        @Test
+        @DisplayName("Anonymizes names inside the ZIP file at MAXIMUM level, including the pre-scan pass")
+        void shouldAnonymizeNamesInsideZipFileAtMaximumLevel() throws Exception {
+            // Given
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.MAXIMUM);
+            when(paramsMixinMock.isCompressionEnabled()).thenReturn(true);
+            app.environment = name -> null;
+
+            // When
+            final int exitCode = app.call();
+
+            // Then
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(errBuffer.toString()).doesNotContain("Failed to process file");
+            final String content = new String(readSingleZipEntry(singleOutputFile(), null).getValue(), StandardCharsets.ISO_8859_1);
+            assertThat(content).containsPattern("class_" + HASH_REGEX).doesNotContain(CLASS_NAME);
+        }
+
         @ParameterizedTest
         @EnumSource(value = AnonymizationLevel.class, names = { "STANDARD", "EXTENDED" })
         void shouldNotPrescanAndKeepNamesBelowMaximumLevel(final AnonymizationLevel level) throws Exception {
@@ -548,15 +669,15 @@ class JHeapAnonymizerApplicationTest {
         }
 
         @Test
-        void shouldReturnOneWhenHeapDumpFilesListIsNull(@TempDir final Path tempDir) throws Exception {
+        void shouldReturnZeroWhenHeapDumpFilesListIsNull(@TempDir final Path tempDir) throws Exception {
             when(paramsMixinMock.getDestinationPath()).thenReturn(tempDir);
             when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
             when(paramsMixinMock.getHeapDumpFiles()).thenReturn(null);
 
             final int exitCode = app.call();
 
-            assertThat(exitCode).isEqualTo(1);
-            assertThat(errBuffer.toString()).contains("Execution has failed");
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(errBuffer.toString()).doesNotContain("Execution has failed");
         }
 
         @Test
@@ -611,6 +732,31 @@ class JHeapAnonymizerApplicationTest {
                     .contains("Deleted incomplete destination file")
                     .contains("_corrupt.hprof");
             assertThat(outBuffer.toString()).contains("1 file(s) processed in total: 0 successful, 1 failed.");
+        }
+
+        @Test
+        @DisplayName("Deletes the already created ZIP file when processing fails with compression enabled")
+        void shouldDeleteZipFileWhenProcessingFailsWithCompressionEnabled(@TempDir final Path tempDir) throws Exception {
+            // Given
+            final Path destinationDir = Files.createDirectory(tempDir.resolve("dest"));
+            final Path corruptFile = tempDir.resolve("corrupt.hprof");
+            Files.write(corruptFile, concat(minimalValidHprofBytes(), new byte[] { (byte) 0x7F }));
+
+            when(paramsMixinMock.getDestinationPath()).thenReturn(destinationDir);
+            when(paramsMixinMock.getHeapDumpFiles()).thenReturn(List.of(corruptFile.toFile()));
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+            when(paramsMixinMock.isCompressionEnabled()).thenReturn(true);
+            app.environment = name -> "test-password";
+
+            // When
+            final int exitCode = app.call();
+
+            // Then
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(destinationDir).isEmptyDirectory();
+            assertThat(errBuffer.toString())
+                    .contains("Deleted incomplete destination file")
+                    .contains("_corrupt.hprof.zip");
         }
 
         @Test

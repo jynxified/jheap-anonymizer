@@ -10,10 +10,12 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.List;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -31,6 +33,12 @@ import hack.jynxified.jheap_anonymizer.cli.Logger;
 import hack.jynxified.jheap_anonymizer.cli.OutputMixin;
 import hack.jynxified.jheap_anonymizer.cli.ParamsMixin;
 import hack.jynxified.jheap_anonymizer.cli.ProgressBar;
+import net.lingala.zip4j.ZipFile;
+import net.lingala.zip4j.exception.ZipException;
+import net.lingala.zip4j.model.FileHeader;
+import net.lingala.zip4j.model.enums.AesKeyStrength;
+import net.lingala.zip4j.model.enums.CompressionMethod;
+import net.lingala.zip4j.model.enums.EncryptionMethod;
 
 @ExtendWith(MockitoExtension.class)
 class ObjectFactoryTest {
@@ -157,6 +165,149 @@ class ObjectFactoryTest {
 
             assertThatThrownBy(() -> objectFactory.createHprofOutputStream(tempFile, 8192, null))
                     .isInstanceOf(NullPointerException.class);
+        }
+    }
+
+    /**
+     * Tests of {@code createCompressedHprofOutputStream(...)}: ZIP structure, optional AES-256 encryption and
+     * argument validation.
+     */
+    @Nested
+    class CreateCompressedHprofOutputStreamTests {
+
+        private static final String FILE_ID = "JAVA PROFILE 1.0.2";
+        private static final String ENTRY_NAME = "output.hprof";
+        private static final char[] PASSWORD = "test-password".toCharArray();
+
+        /**
+         * Writes an HPROF header (only) into a new ZIP file and returns that file.
+         *
+         * @param tempDir The directory in which the ZIP file is created.
+         * @param password The ZIP password, or {@code null} for no encryption.
+         * @return The completed ZIP file.
+         */
+        private File writeCompressedHeader(final Path tempDir, final char[] password) throws Exception {
+            final File zipFile = tempDir.resolve("output.hprof.zip").toFile();
+            when(hprofInputStreamMock.getFileId()).thenReturn(FILE_ID);
+            when(hprofInputStreamMock.getIdentifierSize()).thenReturn(4);
+
+            try (HprofOutputStream outStream = objectFactory.createCompressedHprofOutputStream(
+                    zipFile, ENTRY_NAME, 8192, hprofInputStreamMock, password)) {
+                outStream.writeInt(42);
+            }
+            return zipFile;
+        }
+
+        /**
+         * Reads the content of the single entry of the given ZIP file.
+         *
+         * @param zipFile The ZIP file to read.
+         * @param password The password, or {@code null} if the ZIP file is not encrypted.
+         * @return The content of the entry.
+         */
+        private byte[] readSingleEntry(final File zipFile, final char[] password) throws IOException {
+            try (ZipFile zip = new ZipFile(zipFile, password)) {
+                final FileHeader header = zip.getFileHeaders().get(0);
+                try (InputStream in = zip.getInputStream(header)) {
+                    return in.readAllBytes();
+                }
+            }
+        }
+
+        @Test
+        @DisplayName("Writes the heap dump as the single, unencrypted, deflated entry when no password is given")
+        void shouldWriteUnencryptedSingleEntryWhenPasswordIsNull(@TempDir final Path tempDir) throws Exception {
+            // Given / When
+            final File zipFile = writeCompressedHeader(tempDir, null);
+
+            // Then
+            try (ZipFile zip = new ZipFile(zipFile)) {
+                final List<FileHeader> headers = zip.getFileHeaders();
+                assertThat(headers).singleElement().satisfies(header -> {
+                    assertThat(header.getFileName()).isEqualTo(ENTRY_NAME);
+                    assertThat(header.isEncrypted()).isFalse();
+                    assertThat(header.getCompressionMethod()).isEqualTo(CompressionMethod.DEFLATE);
+                });
+            }
+            assertThat(new String(readSingleEntry(zipFile, null), StandardCharsets.ISO_8859_1)).startsWith(FILE_ID + "\0");
+        }
+
+        @Test
+        @DisplayName("Encrypts the entry with AES-256 when a password is given")
+        void shouldEncryptEntryWithAes256WhenPasswordIsGiven(@TempDir final Path tempDir) throws Exception {
+            // Given / When
+            final File zipFile = writeCompressedHeader(tempDir, PASSWORD.clone());
+
+            // Then
+            try (ZipFile zip = new ZipFile(zipFile)) {
+                final FileHeader header = zip.getFileHeaders().get(0);
+                assertThat(header.isEncrypted()).isTrue();
+                assertThat(header.getEncryptionMethod()).isEqualTo(EncryptionMethod.AES);
+                assertThat(header.getAesExtraDataRecord().getAesKeyStrength()).isEqualTo(AesKeyStrength.KEY_STRENGTH_256);
+            }
+            assertThat(new String(readSingleEntry(zipFile, PASSWORD.clone()), StandardCharsets.ISO_8859_1))
+                    .startsWith(FILE_ID + "\0");
+        }
+
+        @Test
+        @DisplayName("Rejects reading the encrypted entry with a wrong password")
+        void shouldFailToReadEntryWhenPasswordIsWrong(@TempDir final Path tempDir) throws Exception {
+            // Given
+            final File zipFile = writeCompressedHeader(tempDir, PASSWORD.clone());
+
+            // When / Then
+            assertThatThrownBy(() -> readSingleEntry(zipFile, "wrong-password".toCharArray()))
+                    .isInstanceOf(ZipException.class);
+        }
+
+        @Test
+        @DisplayName("Rejects an empty password")
+        void shouldThrowIllegalArgumentExceptionWhenPasswordIsEmpty(@TempDir final Path tempDir) {
+            // Given
+            final File zipFile = tempDir.resolve("output.hprof.zip").toFile();
+
+            // When / Then
+            assertThatThrownBy(() -> objectFactory.createCompressedHprofOutputStream(
+                    zipFile, ENTRY_NAME, 8192, hprofInputStreamMock, new char[0]))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("must not be empty");
+            assertThat(zipFile).doesNotExist();
+        }
+
+        @Test
+        @DisplayName("Rejects a null ZIP file")
+        void shouldThrowNullPointerExceptionWhenZipFileIsNull() {
+            // When / Then
+            assertThatThrownBy(() -> objectFactory.createCompressedHprofOutputStream(
+                    null, ENTRY_NAME, 8192, hprofInputStreamMock, null))
+                    .isInstanceOf(NullPointerException.class)
+                    .hasMessage("zipFile");
+        }
+
+        @Test
+        @DisplayName("Rejects a null entry name")
+        void shouldThrowNullPointerExceptionWhenEntryNameIsNull(@TempDir final Path tempDir) {
+            // Given
+            final File zipFile = tempDir.resolve("output.hprof.zip").toFile();
+
+            // When / Then
+            assertThatThrownBy(() -> objectFactory.createCompressedHprofOutputStream(
+                    zipFile, null, 8192, hprofInputStreamMock, null))
+                    .isInstanceOf(NullPointerException.class)
+                    .hasMessage("entryName");
+        }
+
+        @Test
+        @DisplayName("Rejects a null related input stream")
+        void shouldThrowNullPointerExceptionWhenRelatedInStreamIsNull(@TempDir final Path tempDir) {
+            // Given
+            final File zipFile = tempDir.resolve("output.hprof.zip").toFile();
+
+            // When / Then
+            assertThatThrownBy(() -> objectFactory.createCompressedHprofOutputStream(
+                    zipFile, ENTRY_NAME, 8192, null, null))
+                    .isInstanceOf(NullPointerException.class)
+                    .hasMessage("relatedInStream");
         }
     }
 

@@ -128,6 +128,29 @@ class ParamsMixinTest {
             assertThat(parsedMixin.getHeapDumpFiles())
                     .containsExactly(new File("dump.hprof"));
         }
+
+        @Test
+        @DisplayName("Compression is disabled when -c|--compress is not given")
+        void shouldDisableCompressionWhenCompressOptionIsNotGiven() {
+            // Given / When
+            commandLine.parseArgs("dump.hprof");
+
+            // Then
+            final ParamsMixin parsedMixin = commandLine.getCommand();
+            assertThat(parsedMixin.isCompressionEnabled()).isFalse();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = { "-c", "--compress" })
+        @DisplayName("Compression is enabled by the short and the long form of the compress option")
+        void shouldEnableCompressionWhenCompressOptionIsGiven(final String option) {
+            // Given / When
+            commandLine.parseArgs(option, "dump.hprof");
+
+            // Then
+            final ParamsMixin parsedMixin = commandLine.getCommand();
+            assertThat(parsedMixin.isCompressionEnabled()).isTrue();
+        }
     }
 
     /**
