@@ -21,6 +21,11 @@ Picture this: your application just ran out of memory in production. Again. Some
 
 This is where **jheap-anonymizer** steps in. It reads a heap dump, overwrites all the juicy live data, and writes a new heap dump that you can hand over without losing your job. The best part: the anonymized dump still works perfectly in heap dump analyzers like the Eclipse Memory Analyzer (MAT). Object references, object sizes, the dominator tree, shallow and retained heap: all of it stays exactly the same. Only the secrets are gone. Poof!
 
+Here's how it looks like:
+
+![](./assets/jha_screenshot.jpg "The Java Heap Dump Anonymizer")
+
+
 ## ## Features
 
 - **Three flavors of paranoia:** Choose between the anonymization levels `STANDARD`, `EXTENDED` and `MAXIMUM`, depending on how much you trust the person on the other end.
@@ -225,45 +230,29 @@ jheap-anonymizer -a EXTENDED -c -d ./anonymized /var/dumps/*.hprof
 
 This anonymizes all `.hprof` files in `/var/dumps` on level `EXTENDED`, puts each of them into a ZIP file (encrypted, if the password variable is set), and stores the results in `./anonymized`. Done.
 
-### What the output looks like
-
-Here is a run with a compressed dump and a file that doesn't exist (paths shortened, because nobody needs to see my directory structure):
-
-```
-Processing file 1 of 2...
-
-Input file          : /path/to/app.hprof
-Input file ID       : JAVA PROFILE 1.0.2
-Input file size     : 8658030 byte(s) (8.26 MB)
-Destination file    : /path/to/out/anonymized_20261204-165409_STANDARD_app.hprof.zip
-Anonymization level : STANDARD
-Compression         : ZIP (not encrypted)
-
-Anonymizing...
- 100 % |==============================|   27.2 MB/s | ETA 00:00:00
-
-Finished processing heap dump file after 00:00:00.355.
-148586 record(s) processed, 909699 of 8658030 byte(s) were anonymized [11 %].
-
-Processing file 2 of 2...
-
-# ERROR: /path/to/missing.hprof
-# Failed to process file: /path/to/missing.hprof (No such file or directory)
-
-----------------------------------------------------------------------------------
- 2 file(s) processed in total: 1 successful, 1 failed.
-----------------------------------------------------------------------------------
-```
-
-In a terminal, the progress bar is a single line that keeps updating itself. If the output is redirected to a file or pipe, you get one plain line per 10 % instead, without any escape sequences messing up your log files.
-
-Don't panic if the anonymized percentage looks low. References, IDs and record headers make up a big chunk of every heap dump, and they stay as they are. The percentage only counts the bytes that were actually overwritten. Also note that errors are written to standard error, while everything else goes to standard output. That's why the error lines may show up in a different place when you redirect only one of the two.
-
 ### Exit codes
 
 * **0:** The run has finished. Careful: this includes runs in which individual files have failed. Those are listed in the output and counted in the summary at the end.
 * **1:** The run failed as a whole, e.g. because the destination directory couldn't be created.
 * **2:** Invalid command-line options, e.g. an unknown anonymization level or a buffer size of 4096.
+
+## ## Did anyone say Jehova?
+
+Some everyday topics get people so riled up you’d think they were all collectively sitting on the toilet after a monster dump, realizing they’re completely out of toilet paper.
+
+AI is one of those topics! Or more specifically: AI-assisted software development. Or any of the countless other buzzwords that have popped up around it. Take your pick.
+
+Yeah, fair enough—back in the good old days, software was written by hand. By gruff, muscular, towering men wearing breastplates and helmets, wielding monochrome text-only editors. Or rather: by pale, pimply teenagers and tech-obsessed uncles with wild gray hair. Either way, software development was an art form in its own right. It was pure craftsmanship—from the very first line to the very last.
+
+I belong to that generation, too. I love writing code by hand, and I’ve probably typed, read, and tested several thousand miles of it by now! In fact, **jheap-anonymizer** itself is 98% completely handcrafted.
+
+On the flip side, that doesn’t mean I reject new technologies or run away from them in a panic. When it comes to AI in particular, the IT world is deeply divided. Should you even use it? Isn’t it "uncool" and an absolute no-go for "real" developers? Isn’t that "cheating"? And besides, aren’t we developers just automating ourselves out of a job?
+
+Fact is: AI is a tool! A ridiculously powerful one, sure (maybe more powerful than anything ever invented before), but at the end of the day, still "just" a tool. And a remarkably practical one at that. That’s why, at some point, I brought AI into the development of **jheap-anonymizer**. I had it analyze the code for bugs and generate test classes, I implemented new features with agent assistance, and I used it to write, review, and expand the documentation. All of that saved me hours of repetitive grunt work—and therefore actual lifetime.
+
+Did it make the product any worse? No, quite the opposite! The AI agent caught bugs I had completely missed and failed to find despite months of intensive manual testing. It flagged two significant security vulnerabilities that I was able to patch right away. It wrote more thorough and comprehensive test code than I ever would have myself (and kept it up to date with every single change). And on its own initiative, it suggested adjustments that were genuinely great ideas and enriched the product.
+
+That’s why I have zero problem pointing this out openly. Of course, you’re completely free to turn up your nose and walk away from **jheap-anonymizer**. Or you can simply take it for what it is: a useful piece of software that (hopefully) makes your life a little easier. The choice is yours.
 
 ## ## Disclaimer
 

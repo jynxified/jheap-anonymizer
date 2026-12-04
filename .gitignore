@@ -16,7 +16,7 @@ dependency-reduced-pom.xml
 # Secrets and local settings
 .env
 .env.*
-*/settings.local.json
+.*/settings.local.json
 
 # Logs, OS and editor files
 *.log
