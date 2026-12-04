@@ -271,6 +271,7 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 				failedFilesCntr++;
 				logger.error("# ERROR: %s", inHprofFile.getAbsolutePath());
 	    		logger.error("# Failed to process file: " + e.getMessage());
+				deleteIncompleteOutputFile(outHprofFile);
 				logger.error();
 	    	}
     	}
@@ -281,6 +282,25 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 		logger.info("----------------------------------------------------------------------------------");
     	logger.info();
     }
+
+	/**
+	 * Deletes the destination file of a heap dump whose processing has failed, so that no incomplete or corrupt
+	 * anonymized heap dump is left behind. Does nothing if the file has not been created yet. A failed deletion is
+	 * reported but does not abort the processing of the remaining heap dumps.
+	 *
+	 * @param outHprofFile The destination file of the failed heap dump.
+	 */
+	private void deleteIncompleteOutputFile(final File outHprofFile)
+	{
+		try {
+			if( Files.deleteIfExists(outHprofFile.toPath()) ) {
+				logger.error("# Deleted incomplete destination file: %s", outHprofFile.getAbsolutePath());
+			}
+		}
+		catch(IOException e) {
+			logger.error("# Failed to delete incomplete destination file %s: %s", outHprofFile.getAbsolutePath(), e.getMessage());
+		}
+	}
 
 	/**
 	 * Reads all remaining records of the heap dump, passes each of them to the given handler and shows the progress

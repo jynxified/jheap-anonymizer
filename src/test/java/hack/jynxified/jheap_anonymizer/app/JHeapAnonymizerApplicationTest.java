@@ -587,5 +587,80 @@ class JHeapAnonymizerApplicationTest {
                     .contains("Failed to process file")
                     .contains("not a valid Java HPROF heap dump file");
         }
+
+        @Test
+        @DisplayName("Deletes the already created destination file when processing fails after the header")
+        void shouldDeleteDestinationFileWhenProcessingFailsAfterOutputFileWasCreated(@TempDir final Path tempDir) throws Exception {
+            // Given
+            final Path destinationDir = Files.createDirectory(tempDir.resolve("dest"));
+            final Path corruptFile = tempDir.resolve("corrupt.hprof");
+            Files.write(corruptFile, concat(minimalValidHprofBytes(), new byte[] { (byte) 0x7F }));
+
+            when(paramsMixinMock.getDestinationPath()).thenReturn(destinationDir);
+            when(paramsMixinMock.getHeapDumpFiles()).thenReturn(List.of(corruptFile.toFile()));
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+
+            // When
+            final int exitCode = app.call();
+
+            // Then
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(destinationDir).isEmptyDirectory();
+            assertThat(errBuffer.toString())
+                    .contains("Failed to process file")
+                    .contains("Deleted incomplete destination file")
+                    .contains("_corrupt.hprof");
+            assertThat(outBuffer.toString()).contains("1 file(s) processed in total: 0 successful, 1 failed.");
+        }
+
+        @Test
+        @DisplayName("Reports no deletion when processing fails before the destination file was created")
+        void shouldNotReportDeletionWhenProcessingFailsBeforeOutputFileWasCreated(@TempDir final Path tempDir) throws Exception {
+            // Given
+            final Path destinationDir = Files.createDirectory(tempDir.resolve("dest"));
+            final Path invalidFile = tempDir.resolve("invalid.hprof");
+            Files.write(invalidFile, nullTerminatedString("NOT A VALID HPROF FILE"));
+
+            when(paramsMixinMock.getDestinationPath()).thenReturn(destinationDir);
+            when(paramsMixinMock.getHeapDumpFiles()).thenReturn(List.of(invalidFile.toFile()));
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+
+            // When
+            final int exitCode = app.call();
+
+            // Then
+            assertThat(exitCode).isEqualTo(0);
+            assertThat(destinationDir).isEmptyDirectory();
+            assertThat(errBuffer.toString())
+                    .contains("Failed to process file")
+                    .doesNotContain("Deleted incomplete destination file");
+        }
+
+        @Test
+        @DisplayName("Keeps the destination file of a successful heap dump when another heap dump fails")
+        void shouldKeepOnlySuccessfulDestinationFileWhenOneOfTwoFilesFails(@TempDir final Path tempDir) throws Exception {
+            // Given
+            final Path destinationDir = Files.createDirectory(tempDir.resolve("dest"));
+            final Path corruptFile = tempDir.resolve("corrupt.hprof");
+            Files.write(corruptFile, concat(minimalValidHprofBytes(), new byte[] { (byte) 0x7F }));
+            final Path validFile = tempDir.resolve("valid.hprof");
+            Files.write(validFile, minimalValidHprofBytes());
+
+            when(paramsMixinMock.getDestinationPath()).thenReturn(destinationDir);
+            when(paramsMixinMock.getHeapDumpFiles()).thenReturn(List.of(corruptFile.toFile(), validFile.toFile()));
+            when(paramsMixinMock.getAnonymizationLevel()).thenReturn(AnonymizationLevel.STANDARD);
+
+            // When
+            final int exitCode = app.call();
+
+            // Then
+            assertThat(exitCode).isEqualTo(0);
+            try (Stream<Path> files = Files.list(destinationDir)) {
+                assertThat(files)
+                        .singleElement()
+                        .satisfies(path -> assertThat(path.getFileName().toString()).endsWith("_valid.hprof"));
+            }
+            assertThat(outBuffer.toString()).contains("2 file(s) processed in total: 1 successful, 1 failed.");
+        }
     }
 }
