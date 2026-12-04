@@ -47,7 +47,7 @@ What gets anonymized depends on the anonymization level. Each level includes eve
 
 | Level      | What gets anonymized                                                                                                                                                                                              |
 |------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `STANDARD` | **Live data:** the values of all primitive instance fields (`int`, `long`, `boolean`, `char`, ...) and the contents of all primitive arrays. Since strings are backed by `byte[]` or `char[]` arrays, this includes the contents of all strings. |
+| `STANDARD` | **Live data:** the values of all primitive instance fields (`int`, `long`, `boolean`, `char`, ...) and the contents of all primitive arrays. Since strings are backed by `byte[]` or `char[]` arrays, this includes the contents of all strings. In short: all live data. |
 | `EXTENDED` | Additionally, the primitive values in the constant pools and static fields of all classes.                                                                                                                       |
 | `MAXIMUM`  | Additionally, all **names**: class, method, field and source file names, plus every other entry of the dump's string table.                                                                                     |
 
