@@ -286,4 +286,4 @@ Also, check out my BLOG for news about Cybersecurity, Security Vulnerabilities, 
 
 ## ## History
 
-* **1.0.0 (2026-10-06):** Initial version.
+* **1.0.0 (2026-12-04):** Initial version.
