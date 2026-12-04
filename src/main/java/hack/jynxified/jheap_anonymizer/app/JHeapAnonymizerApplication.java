@@ -133,8 +133,7 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 			return 0;
 			
 		} catch(Exception e) {
-			io.err().println("Execution has failed: " + e.getMessage());
-			e.printStackTrace(io.err());
+			io.err().println("# ERROR: Execution has failed: " + e.getMessage());
 			return 1;
 		}
 	}
@@ -246,12 +245,12 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	    		// records referencing it. Afterwards, the same stream is reset for the regular pass.
 	    		if (anonymizationLevel.isAtLeast(AnonymizationLevel.MAXIMUM)) {
 
-	    			logger.info("Pre-scanning heap dump to classify identifiers...");
+	    			logger.info("Pre-scanning to classify identifiers...");
 	    			processAllRecords(inStream, inHprofFileSize, processor::prescanDumpRecord);
 	    			inStream.clear();
 	    		}
 
-				logger.info("Anonymizing heap dump...");
+				logger.info("Anonymizing...");
 	    		final long recordCntr = processAllRecords(inStream, inHprofFileSize, processor::processDumpRecord);
 	    		
 	    		// Print status information on processed file.
@@ -270,14 +269,16 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 	    	}
 	    	catch(Exception e) {
 				failedFilesCntr++;
-				logger.error(inHprofFile.getAbsolutePath());
-	    		logger.error("Failed to process file: " + e.getMessage());
+				logger.error("# ERROR: %s", inHprofFile.getAbsolutePath());
+	    		logger.error("# Failed to process file: " + e.getMessage());
 				logger.error();
 	    	}
     	}
-    	
-    	logger.info("%d file(s) processed in total: %d successful, %d failed.", processedFilesCntr,
+
+		logger.info("----------------------------------------------------------------------------------");
+    	logger.info(" %d file(s) processed in total: %d successful, %d failed.", processedFilesCntr,
 				processedHeapDumpsCntr, failedFilesCntr);
+		logger.info("----------------------------------------------------------------------------------");
     	logger.info();
     }
 

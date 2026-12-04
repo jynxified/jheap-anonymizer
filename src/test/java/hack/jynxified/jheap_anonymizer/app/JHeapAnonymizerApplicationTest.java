@@ -259,7 +259,7 @@ class JHeapAnonymizerApplicationTest {
 
             assertThat(exitCode).isEqualTo(0);
             assertThat(errBuffer.toString()).doesNotContain("Failed to process file");
-            assertThat(outBuffer.toString()).contains("Pre-scanning heap dump to classify identifiers...");
+            assertThat(outBuffer.toString()).contains("Pre-scanning to classify identifiers...");
 
             final String output = new String(readSingleOutputFile(), StandardCharsets.ISO_8859_1);
             assertThat(output)
@@ -389,8 +389,8 @@ class JHeapAnonymizerApplicationTest {
 
             // The pre-scan progress is printed between the two phase headlines, the processing progress afterwards.
             final String output = outBuffer.toString();
-            final int prescanStart = output.indexOf("Pre-scanning heap dump");
-            final int processingStart = output.indexOf("Anonymizing heap dump...");
+            final int prescanStart = output.indexOf("Pre-scanning to classify");
+            final int processingStart = output.indexOf("Anonymizing...");
             final int processingEnd = output.indexOf("Finished processing heap dump file");
             assertThat(prescanStart).isNotNegative().isLessThan(processingStart);
             assertThat(processingStart).isLessThan(processingEnd);
