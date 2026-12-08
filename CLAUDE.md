@@ -23,6 +23,10 @@ java -jar target/jheap-anonymizer-1.0.0-SNAPSHOT-jar-with-dependencies.jar [-a L
 There is no Maven wrapper and no formatter, linter or static analysis plugin (Spotless, Checkstyle, SpotBugs, PMD,
 JaCoCo, OWASP Dependency-Check) configured in `pom.xml`; the build only compiles and runs Surefire.
 
+CI: `.github/workflows/build.yml` (GitHub Actions) runs `mvn clean package` on Java 17, 21 and 25 for pushes and
+pull requests to `main`; its status badge sits next to the license and AI assistance badges below the title in
+`README.md`. Actions are pinned to commit SHAs.
+
 `LargeHeapDumpGenerator` (test sources) is not a JUnit test; it generates a ~4 GiB real heap dump for manual tests:
 `mvn test-compile && java -cp target/test-classes hack.jynxified.jheap_anonymizer.app.LargeHeapDumpGenerator [targetFile] [sizeInMiB]`.
 

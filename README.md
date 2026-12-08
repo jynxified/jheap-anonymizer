@@ -15,6 +15,10 @@
 
 # ## jheap-anonymizer
 
+[![Build](https://github.com/jynxified/jheap-anonymizer/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/jynxified/jheap-anonymizer/actions/workflows/build.yml)
+[![License: CC BY-NC-ND 4.0](https://img.shields.io/badge/License-CC%20BY--NC--ND%204.0-lightgrey.svg)](./LICENSE)
+[![Built with AI assistance](https://img.shields.io/badge/Built%20with-AI%20assistance-D97757?logo=claude&logoColor=white)](#-did-anyone-say-jehova)
+
 **jheap-anonymizer** is a command-line tool that anonymizes Java heap dumps (HPROF files).
 
 Picture this: your application just ran out of memory in production. Again. Somebody has to analyze the heap dump, and that somebody is sitting in another team, another company, or another time zone. Unfortunately, a heap dump is basically a snapshot of everything your JVM had on its mind at that moment: passwords, session tokens, customer names, credit card numbers, that embarrassing log message you forgot to remove... You get the idea. Sending that file around is roughly as smart as mailing your house keys along with a note saying where you live.
@@ -24,7 +28,6 @@ This is where **jheap-anonymizer** steps in. It reads a heap dump, overwrites al
 Here's how it looks like:
 
 ![](./assets/jha_screenshot.jpg "The Java Heap Dump Anonymizer")
-
 
 ## ## Features
 
@@ -106,6 +109,8 @@ In case you only want to run the tests (because you don't trust me, which is fai
 ```bash
 mvn test
 ```
+
+And in case you don't even trust your own machine: GitHub builds and tests every push on Java 17, 21 and 25. The badge at the very top tells you whether the latest build is green. If it's red, I'm probably already on it. Probably.
 
 ## ## Usage
 

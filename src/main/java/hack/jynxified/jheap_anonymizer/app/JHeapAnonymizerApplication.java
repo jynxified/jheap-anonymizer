@@ -145,7 +145,7 @@ public final class JHeapAnonymizerApplication implements Callable<Integer>
 			return 0;
 			
 		} catch(Exception e) {
-			io.err().println("# ERROR: Execution has failed: " + e.getMessage());
+			logger.error("# ERROR: Execution has failed: %s", e.getMessage());
 			return 1;
 		}
 	}
