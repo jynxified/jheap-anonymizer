@@ -16,6 +16,7 @@
 # ## jheap-anonymizer
 
 [![Build](https://github.com/jynxified/jheap-anonymizer/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/jynxified/jheap-anonymizer/actions/workflows/build.yml)
+[![Code coverage](https://raw.githubusercontent.com/jynxified/jheap-anonymizer/badges/coverage.svg)](https://github.com/jynxified/jheap-anonymizer/actions/workflows/build.yml)
 [![License: CC BY-NC-ND 4.0](https://img.shields.io/badge/License-CC%20BY--NC--ND%204.0-lightgrey.svg)](./LICENSE)
 [![Built with AI assistance](https://img.shields.io/badge/Built%20with-AI%20assistance-D97757?logo=claude&logoColor=white)](#-did-anyone-say-jehova)
 
@@ -111,6 +112,8 @@ mvn test
 ```
 
 And in case you don't even trust your own machine: GitHub builds and tests every push on Java 17, 21 and 25. The badge at the very top tells you whether the latest build is green. If it's red, I'm probably already on it. Probably.
+
+Right next to it sits the code coverage badge. It shows how much of the code the tests actually run through, measured with [JaCoCo](https://www.jacoco.org/jacoco/) and refreshed with every push to `main`. In case you want to see the details yourself, every local build leaves a full HTML report in `target/site/jacoco/index.html`. Spoiler: it's a lot of green. And it has to stay that way: if line or branch coverage ever drops below 80 %, the build fails. No tests, no JAR. Harsh, but fair.
 
 ## ## Usage
 

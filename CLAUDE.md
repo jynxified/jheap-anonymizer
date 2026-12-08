@@ -15,17 +15,23 @@ output format, exit codes) and is written in a casual, joking tone that changes 
 ```bash
 mvn clean package                      # compile, run all tests, build target/*-jar-with-dependencies.jar
 mvn test                               # tests only
-mvn test -Dtest=AnonymizerRecordProcessorTest                 # single test class
-mvn test -Dtest='AnonymizerRecordProcessorTest$ConstructorTests*'   # single @Nested group
+mvn test -Dtest=AnonymizerRecordProcessorTest -Djacoco.haltOnFailure=false                 # single test class
+mvn test -Dtest='AnonymizerRecordProcessorTest$ConstructorTests*' -Djacoco.haltOnFailure=false   # single @Nested group
 java -jar target/jheap-anonymizer-1.0.0-SNAPSHOT-jar-with-dependencies.jar [-a LEVEL] [-c] [-d DIR] [-b MB] [-v|-vv] FILE...
 ```
 
 There is no Maven wrapper and no formatter, linter or static analysis plugin (Spotless, Checkstyle, SpotBugs, PMD,
-JaCoCo, OWASP Dependency-Check) configured in `pom.xml`; the build only compiles and runs Surefire.
+OWASP Dependency-Check) configured in `pom.xml`; the build compiles, runs Surefire and creates a JaCoCo coverage
+report (`target/site/jacoco/`, phase `test`). Also in phase `test`, `jacoco:check` fails the build if line or branch
+coverage of the whole bundle drops below 80 %. Partial test runs (`-Dtest=...`) therefore need
+`-Djacoco.haltOnFailure=false`, and `target/jacoco.exec` is appended to across runs, so only builds starting with
+`clean` produce reliable numbers.
 
 CI: `.github/workflows/build.yml` (GitHub Actions) runs `mvn clean package` on Java 17, 21 and 25 for pushes and
-pull requests to `main`; its status badge sits next to the license and AI assistance badges below the title in
-`README.md`. Actions are pinned to commit SHAs.
+pull requests to `main`. On pushes to `main`, the `coverage-badge` job (the only one with `contents: write`) turns the
+Java 17 `jacoco.csv` into `coverage.svg` and force-pushes it as a single commit to the orphan branch `badges`. Below
+the title in `README.md`, the badges are ordered: build status, code coverage (served from that branch), license, AI
+assistance. Actions are pinned to commit SHAs.
 
 `LargeHeapDumpGenerator` (test sources) is not a JUnit test; it generates a ~4 GiB real heap dump for manual tests:
 `mvn test-compile && java -cp target/test-classes hack.jynxified.jheap_anonymizer.app.LargeHeapDumpGenerator [targetFile] [sizeInMiB]`.
